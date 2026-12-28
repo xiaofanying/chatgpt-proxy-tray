@@ -9,6 +9,7 @@ namespace ChatGptProxyTray
     {
         public ProxyProbeResult Proxy = new ProxyProbeResult();
         public List<ProcEntry> Processes = new List<ProcEntry>();
+        public List<ProcEntry> UnclassifiedProcesses = new List<ProcEntry>();
         public AppState App = AppState.NotRunning;
         public string DetectedProxyUrl = "";
         public string MainCommandLine = "";
@@ -58,15 +59,23 @@ namespace ChatGptProxyTray
 
         public static StatusReport Evaluate(AppConfig cfg, ProxyProbeResult probe)
         {
-            return EvaluateSynthetic(cfg, probe, AppProcess.Query(), AppProcess.QuerySkydive(), TcpTable.GetConnections());
+            List<ProcEntry> unclassified;
+            List<ProcEntry> processes = AppProcess.QueryWithUnclassified(out unclassified);
+            return EvaluateSynthetic(cfg, probe, processes, unclassified, AppProcess.QuerySkydive(), TcpTable.GetConnections());
         }
 
         // 拆出合成数据入口，供单元测试覆盖归属、连接与 Skydive 状态，不依赖真实进程和网络。
         public static StatusReport EvaluateSynthetic(AppConfig cfg, ProxyProbeResult probe, List<ProcEntry> processes, List<ProcEntry> skydiveProcesses, List<TcpRow> rows)
         {
+            return EvaluateSynthetic(cfg, probe, processes, null, skydiveProcesses, rows);
+        }
+
+        public static StatusReport EvaluateSynthetic(AppConfig cfg, ProxyProbeResult probe, List<ProcEntry> processes, List<ProcEntry> unclassifiedProcesses, List<ProcEntry> skydiveProcesses, List<TcpRow> rows)
+        {
             StatusReport report = new StatusReport();
             report.Proxy = probe ?? new ProxyProbeResult();
             report.Processes = processes ?? new List<ProcEntry>();
+            report.UnclassifiedProcesses = unclassifiedProcesses ?? new List<ProcEntry>();
             report.SkydiveProcesses = skydiveProcesses ?? new List<ProcEntry>();
 
             string detected;

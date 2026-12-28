@@ -277,63 +277,24 @@ namespace ChatGptProxyTray
         {
             _report = report;
 
+            TrayVisual visual = TrayPolicy.Describe(report);
             Color color;
-            string tooltip;
-            if (!report.Proxy.PortOpen)
+            switch (visual.Color)
             {
-                color = ColorRed;
-                tooltip = "Clash :" + report.Proxy.Port + " 不可用";
-            }
-            else if (report.App == AppState.Proxied && report.HasLeak)
-            {
-                color = ColorRed;
-                tooltip = "代理模式下检测到疑似直连 " + report.DirectRemotes.Count + " 条";
-            }
-            else if (!report.Proxy.TunnelOk)
-            {
-                color = ColorYellow;
-                tooltip = "Clash :" + report.Proxy.Port + " 端口通但出网验证失败";
-            }
-            else
-            {
-                switch (report.App)
-                {
-                    case AppState.Proxied:
-                        color = ColorGreen;
-                        tooltip = "ChatGPT 已走代理 :" + report.Proxy.Port;
-                        break;
-                    case AppState.ProxiedOtherPort:
-                        color = ColorYellow;
-                        tooltip = "ChatGPT 代理端口不一致";
-                        break;
-                    case AppState.Unproxied:
-                        color = ColorYellow;
-                        tooltip = "ChatGPT 直连中 · 右键重启";
-                        break;
-                    default:
-                        color = ColorGray;
-                        tooltip = "ChatGPT 未运行 · Clash :" + report.Proxy.Port;
-                        break;
-                }
-            }
-            if (report.SkydiveRunning)
-            {
-                if (color.ToArgb() == ColorGreen.ToArgb())
-                {
+                case TrayColor.Red:
+                    color = ColorRed;
+                    break;
+                case TrayColor.Yellow:
                     color = ColorYellow;
-                    tooltip = "ChatGPT 已走代理 · Skydive 运行中（WebRTC 可能直连）";
-                }
-                else if (color.ToArgb() == ColorGray.ToArgb())
-                {
-                    color = ColorYellow;
-                    tooltip = "ChatGPT 未运行 · Skydive 运行中（WebRTC 可能直连）";
-                }
-                else
-                {
-                    tooltip += " · Skydive 运行中（WebRTC 可能直连）";
-                }
+                    break;
+                case TrayColor.Green:
+                    color = ColorGreen;
+                    break;
+                default:
+                    color = ColorGray;
+                    break;
             }
-            SetIcon(color, tooltip);
+            SetIcon(color, visual.Tooltip);
 
             string proxyUrl = report.Proxy.ProxyUrl.Length > 0 ? report.Proxy.ProxyUrl : _cfg.BuildProxyUrl(report.Proxy.Port);
             if (!report.Proxy.PortOpen) _itemProxy.Text = "Clash：" + proxyUrl + "  不可用";
@@ -677,8 +638,9 @@ namespace ChatGptProxyTray
 
         private void OnToggleAutoLaunch(object sender, EventArgs e)
         {
-            _cfg.AutoLaunchOnClash = !_cfg.AutoLaunchOnClash;
-            SaveConfigValue("clash", "auto_launch", _cfg.AutoLaunchOnClash ? "true" : "false");
+            bool next = !_cfg.AutoLaunchOnClash;
+            if (!SaveConfigValue("clash", "auto_launch", next ? "true" : "false")) return;
+            _cfg.AutoLaunchOnClash = next;
             _autoLaunchArmed = true;
             UpdateClashMenu();
             ShowBalloon("自动启动", _cfg.AutoLaunchOnClash ? "Clash 就绪且 ChatGPT 未运行时会自动启动它。" : "已关闭自动启动。", ToolTipIcon.Info);
@@ -720,13 +682,23 @@ namespace ChatGptProxyTray
             _configWriteTime = GetConfigWriteTime();
         }
 
-        private void SaveConfigValue(string section, string key, string value)
+        private bool SaveConfigValue(string section, string key, string value)
         {
-            if (_cfg.SetValue(section, key, value))
+            return SaveConfigValues(new ConfigChange[] { new ConfigChange(section, key, value) });
+        }
+
+        private bool SaveConfigValues(ConfigChange[] changes)
+        {
+            if (_cfg.SetValues(changes))
             {
                 // 同步更新时间戳，防止自身写配置在下一次定时器 tick 被误判为外部改动而重复重载
                 _configWriteTime = GetConfigWriteTime();
+                return true;
             }
+            string detail = string.IsNullOrEmpty(_cfg.LastError) ? "无法写入配置文件。" : _cfg.LastError;
+            Log.Warn("保存配置失败: " + detail);
+            ShowBalloon("保存配置失败", "设置未更改，已保留原配置。\n" + detail, ToolTipIcon.Error);
+            return false;
         }
 
         // ---- 状态面板 ----
@@ -859,20 +831,26 @@ namespace ChatGptProxyTray
         private void ConsiderGuard(StatusReport report)
         {
             if (report == null) return;
-            if (report.App != AppState.Unproxied && report.App != AppState.ProxiedOtherPort)
+            GuardAction action = GuardPolicy.Decide(
+                report.App,
+                report.Proxy.Usable,
+                _cfg.GuardEnabled,
+                _cfg.GuardAutoTakeover,
+                _directNotified,
+                _guardAutoRunning,
+                _actionBusy,
+                DateTime.UtcNow.Subtract(_lastGuardAutoAt));
+            if (action == GuardAction.ClearNotification)
             {
                 _directNotified = false;
                 return;
             }
-            // Clash 代理不可用或 CONNECT 验证失败时不锁死 _directNotified，等代理真正可用后再提示/接管
-            if (!report.Proxy.Usable) return;
-            if (!_cfg.GuardEnabled || _directNotified || _guardAutoRunning || _actionBusy) return;
-            if (DateTime.UtcNow.Subtract(_lastGuardAutoAt).TotalSeconds < 30) return;
+            if (action == GuardAction.None) return;
 
             _directNotified = true;
             Log.Info("守护模式: 检测到 ChatGPT 未走代理（" + report.App + "）");
 
-            if (_cfg.GuardAutoTakeover)
+            if (action == GuardAction.Takeover)
             {
                 _lastGuardAutoAt = DateTime.UtcNow;
                 _guardAutoRunning = true;
@@ -891,14 +869,18 @@ namespace ChatGptProxyTray
         // 避免覆盖「已启动/正在验证」和可点击的守护提示。
         private void ConsiderSkydive(StatusReport report)
         {
-            if (report == null || !report.SkydiveRunning)
+            SkydiveAction action = SkydivePolicy.Decide(
+                report != null && report.SkydiveRunning,
+                _skydiveNotified,
+                _actionBusy,
+                _guardAutoRunning,
+                DateTime.UtcNow - _lastBalloonAt);
+            if (action == SkydiveAction.ClearNotification)
             {
                 _skydiveNotified = false;
                 return;
             }
-            if (_skydiveNotified) return;
-            if ((DateTime.UtcNow - _lastBalloonAt).TotalSeconds < 8) return;
-            if (_actionBusy || _guardAutoRunning) return;
+            if (action != SkydiveAction.Notify) return;
 
             _skydiveNotified = true;
             Log.Info("检测到 Skydive 运行，提示 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
@@ -919,8 +901,9 @@ namespace ChatGptProxyTray
 
         private void OnToggleGuard(object sender, EventArgs e)
         {
-            _cfg.GuardEnabled = !_cfg.GuardEnabled;
-            SaveConfigValue("guard", "enabled", _cfg.GuardEnabled ? "true" : "false");
+            bool next = !_cfg.GuardEnabled;
+            if (!SaveConfigValue("guard", "enabled", next ? "true" : "false")) return;
+            _cfg.GuardEnabled = next;
             _directNotified = false;
             _itemGuard.Checked = _cfg.GuardEnabled;
             ShowBalloon("守护模式", _cfg.GuardEnabled
@@ -930,12 +913,20 @@ namespace ChatGptProxyTray
 
         private void OnToggleGuardAuto(object sender, EventArgs e)
         {
-            _cfg.GuardAutoTakeover = !_cfg.GuardAutoTakeover;
-            SaveConfigValue("guard", "auto_takeover", _cfg.GuardAutoTakeover ? "true" : "false");
-            if (_cfg.GuardAutoTakeover && !_cfg.GuardEnabled)
+            bool next = !_cfg.GuardAutoTakeover;
+            bool enableGuard = next && !_cfg.GuardEnabled;
+            ConfigChange[] changes = enableGuard
+                ? new ConfigChange[]
+                {
+                    new ConfigChange("guard", "auto_takeover", next ? "true" : "false"),
+                    new ConfigChange("guard", "enabled", "true")
+                }
+                : new ConfigChange[] { new ConfigChange("guard", "auto_takeover", next ? "true" : "false") };
+            if (!SaveConfigValues(changes)) return;
+            _cfg.GuardAutoTakeover = next;
+            if (enableGuard)
             {
                 _cfg.GuardEnabled = true;
-                SaveConfigValue("guard", "enabled", "true");
             }
             _directNotified = false;
             _itemGuardAuto.Checked = _cfg.GuardAutoTakeover;
@@ -993,7 +984,7 @@ namespace ChatGptProxyTray
         {
             _icon.Icon = GetIcon(color);
             if (tooltip == null) tooltip = "";
-            if (tooltip.Length > 62) tooltip = tooltip.Substring(0, 62);
+            if (tooltip.Length > TrayPolicy.MaxTooltipLength) tooltip = tooltip.Substring(0, TrayPolicy.MaxTooltipLength);
             _icon.Text = tooltip;
         }
 

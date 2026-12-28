@@ -30,6 +30,8 @@
 
 `v1.3.0` 主要更新：适配 `OpenAI.Codex 26.1218.6710.0`，按进程树识别 ChatGPT / codex / Node 辅助进程并收紧关闭范围；启动前统一要求端口监听且 CONNECT 出网验证通过；Skydive 单独提示且不参与关闭；新增 72 项单元测试与 58 项冒烟回归。详见 [v1.3.0 更新说明](docs/releases/v1.3.0.md)。
 
+> **开发分支更新（尚未打包进当前 Release）**：配置保存改为自动备份 + 临时文件原子替换，保存失败时保留原配置并在托盘 / 命令行明确提示；新增「未归类子进程」诊断，用来发现 ChatGPT 新版新增但尚未纳入名单的辅助进程；守护 / 托盘状态判断抽成纯函数并补充单元测试，同时接入 GitHub Actions CI。下面相关说明已按开发分支更新，下载区仍为 `v1.3.0` 发布包。
+
 > exe 未做代码签名，首次运行可能被 SmartScreen 提示「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」；如果还是被拦，先在 PowerShell 里执行 `Unblock-File .\ChatGptProxyTray.exe` 再运行。
 
 ## 环境要求
@@ -67,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File .\package.ps1
 | ChatGPT：已走代理（N 条经代理连接） | 当前应用状态 |
 | 启动 / 重启为代理（一个按钮智能切换） | ChatGPT 未运行时显示「启动 ChatGPT（走代理）」；检测到直连或端口不一致时自动变成「重启为代理（接管当前实例）」，点一下即关闭并以代理方式重启；已走代理时显示「ChatGPT 已走代理」且不可点 |
 | 关闭 ChatGPT | 关闭 ChatGPT 归属的全部进程（含 codex 与辅助进程；不含独立的 Codex CLI / Node，也不关闭 Skydive；会弹确认框，避免误点丢失正在生成的内容） |
-| 打开状态面板 | 双击托盘图标（单击不响应，避免误触）或点此打开：支持缩放、高 DPI 与右键复制的状态/连接/规则命中窗口；底部单独显示 Skydive 运行状态 |
+| 打开状态面板 | 双击托盘图标（单击不响应，避免误触）或点此打开：支持缩放、高 DPI 与右键复制的状态/连接/规则命中窗口；底部单独显示 Skydive 运行状态，出现未归类子进程时显示橙色警告，点击可直接生成诊断 |
 | 守护模式（发现直连时提示） | 勾选开关；ChatGPT 直连时弹气泡，点击气泡即接管 |
 | 发现直连时自动接管（重启为代理） | 勾选开关（默认关）；发现直连自动重启为代理，会中断当前会话 |
 | 开机自启（登录时启动托盘） | 勾选开关，写 `HKCU\...\Run`；不需要管理员 |
@@ -109,7 +111,7 @@ ChatGptProxyTray.exe --panel              启动托盘并打开状态面板（�
 ChatGptProxyTray.exe --help / -h / /?     帮助
 ```
 
-结果同时写入程序目录的 `last-result.txt`；退出码：`0` 成功、`1` 失败、`2` 参数错误、`3` 已在运行、`4` 启动失败。开启 `verify_connect` 时，若代理端口未监听或 CONNECT 验证失败，`--launch` 会拒绝启动并返回失败；`--status` 对应返回 `1`。
+结果同时写入程序目录的 `last-result.txt`；退出码：`0` 成功、`1` 失败、`2` 参数错误、`3` 已在运行、`4` 启动失败。开启 `verify_connect` 时，若代理端口未监听或 CONNECT 验证失败，`--launch` 会拒绝启动并返回失败；`--status` 对应返回 `1`。`--guard`、`--guard-auto`、`--clash-auto`、`--autostart` 等写配置的命令在保存失败时返回 `1`，并输出 `写入配置文件失败: <原因>`（不会改动原配置）。
 
 ## 工作原理
 
@@ -127,6 +129,7 @@ ChatGptProxyTray.exe --help / -h / /?     帮助
    - `GetExtendedTcpTable` 读内核 TCP 连接表：远端等于代理主机与端口的计入「经代理连接」，其他回环端口是本地服务，非回环远端即「疑似直连」；
    - 只有后代 `codex.exe` 会计入 `codex: 存在 / 走代理`，用来确认核心进程继承了环境变量；独立 Codex CLI 不会再被误报为 ChatGPT 的 codex 核心；
    - `Skydive.exe` 单独枚举，不进入 ChatGPT 进程集合：状态、诊断报告和面板会单独提示其运行，但不会把它算作 ChatGPT 代理成功，也不会关闭或重启它。
+   - **未归类子进程**：对已确认属于 ChatGPT 根进程后代、但不在内置候选名单 / 桥接进程 / Skydive 中的进程（例如新版新增的工具宿主、`conhost.exe` 等）单独列出。状态报告提示数量，`--diag` 列出 PID、父 PID、命令行，状态面板显示橙色警告；它们**不会**计入「相关进程」、代理连接统计、泄漏判断或 `--close` 关闭范围，避免工具误杀未知进程。
 4. **关闭**：只关闭 ChatGPT 归属进程（`ChatGpt` / `Codex` / `Helper`），不触碰独立 Codex CLI、普通 Node、浏览器扩展桥接进程或 Skydive。枚举属于这些进程的所有可见顶层窗口逐个 `PostMessage(WM_CLOSE)`（无可见窗口时对主窗补发关闭信号）；一旦「根进程退出」或「可见窗口全部消失」，每 200ms 轮询等待最多 2 秒收尾，提前退完即结束，超时再强制清理残留子进程。旧缓存中有归属标记的孤儿辅助进程会保留在清理范围内，避免子进程先退出父进程后残留。
 5. **Clash 联动**：支持两种接入方式：
    - **本机命名管道（默认）**：自动发现 Clash Verge 的 `\\.\pipe\verge-mihomo-production-*` 管道；
@@ -134,10 +137,11 @@ ChatGptProxyTray.exe --help / -h / /?     帮助
    通过 `/configs`、`/proxies`、`/connections` 读取模式、TUN、策略组（含节点测速延迟）与活跃连接命中，并支持热切换模式/节点/TUN。
 6. **守护模式**：托盘每次刷新状态时，若代理已就绪（端口监听且 CONNECT 验证通过）且发现 ChatGPT 未走代理（直连或代理端口不一致），弹气泡提示；点击气泡或菜单「重启为代理」即可关闭并重启。也可打开「自动接管」（默认关，带 30 秒冷却）；CONNECT 验证失败时只会提示代理不可用，不会触发自动重启。
 7. **开机自启**：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `ChatGptProxyTray` 值（当前 exe 路径），不需要管理员；托盘启动时如果发现记录的是旧路径（比如移动了目录），会自动更新。
-8. **诊断报告**：`--diag` 或菜单「生成诊断报告」把配置、代理探测、进程树、TCP 连接、Clash 状态、日志尾部写成一个文本文件到程序目录的 `diag\`（`api_secret` 会自动脱敏）。
-9. **状态面板**：双击托盘图标（或菜单「打开状态面板」、`--panel`，或再次运行 exe 唤醒已有实例）打开可缩放的高 DPI 面板，实时显示代理、ChatGPT、连接统计、Clash 模式/节点（含延迟）和守护开关，底部单独显示 Skydive 运行状态；通过 `/connections` 列出 ChatGPT / codex 每条活跃连接命中的规则、代理链和上下行字节（**即使 Clash 未开启 `find-process-mode` 导致 `metadata.process` 为空，也会通过本机 TCP 连接表的源端口自动反查所属进程**；只有 `ChatGPT*` 进程名允许无源端口映射时的回退，`codex.exe` / `node.exe` 不做名称回退，避免独立 CLI 或 Node 连接被误归属），列表双缓冲防闪烁、刷新时保留选中行与滚动位置，并支持右键复制目标/规则/代理链。
+8. **诊断报告**：`--diag` 或菜单「生成诊断报告」把配置、代理探测、进程树、未归类子进程（含命令行）、TCP 连接、Clash 状态、日志尾部写成一个文本文件到程序目录的 `diag\`（`api_secret` 会自动脱敏）。
+9. **状态面板**：双击托盘图标（或菜单「打开状态面板」、`--panel`，或再次运行 exe 唤醒已有实例）打开可缩放的高 DPI 面板，实时显示代理、ChatGPT、连接统计、Clash 模式/节点（含延迟）和守护开关，底部单独显示 Skydive 与未归类子进程状态（有未归类进程时点击提示行可生成诊断）；通过 `/connections` 列出 ChatGPT / codex 每条活跃连接命中的规则、代理链和上下行字节（**即使 Clash 未开启 `find-process-mode` 导致 `metadata.process` 为空，也会通过本机 TCP 连接表的源端口自动反查所属进程**；只有 `ChatGPT*` 进程名允许无源端口映射时的回退，`codex.exe` / `node.exe` 不做名称回退，避免独立 CLI 或 Node 连接被误归属），列表双缓冲防闪烁、刷新时保留选中行与滚动位置，并支持右键复制目标/规则/代理链。
 10. **连接与命中查看**：`--connections` 在命令行输出同样两份数据——进程自己到代理端点的 ESTABLISHED 连接（区分「经代理 / 本地 / 直连!」），以及 Clash 侧每条连接的「进程 + 规则 + 代理链」（同样优先用源端口反查；只有 `ChatGPT*` 名称回退），用来确认流量到底走了哪个节点。
 11. **配置热重载**：托盘每次刷新时检查 `config.ini` 的修改时间，变了就重新加载（代理端口、守护、Clash、UI 段全部生效），菜单里也有「重新加载配置」手动触发；改配置不需要重启托盘。
+12. **配置保存保护**：托盘菜单 / 命令行写配置时，先把当前内容备份为 `config.ini.bak`，再把完整新内容写到同目录临时文件，最后通过 `File.Replace` 原子替换正式配置并保留备份。读取 / 替换失败时不会改动正式配置与备份，临时文件会清理；托盘弹错误气泡并写日志，命令行返回 `1` 和具体原因。`--guard-auto on` 同时写入 `enabled` 与 `auto_takeover` 时合并为一次保存，不会出现只写成功一半的状态。
 
 ## 配置（config.ini）
 
@@ -191,6 +195,8 @@ refresh_seconds=3
 verify_seconds=8
 ```
 
+程序通过菜单或命令行修改配置时会使用「备份 + 临时文件 + 原子替换」：原配置先复制为 `config.ini.bak`，写入失败时正式配置和备份都保持不变。若看到「保存配置失败 / 写入配置文件失败」，请检查 `config.ini` 是否被其他程序占用、只读或所在目录无写权限；释放占用后重试即可，无需手动修复被截断的配置文件。
+
 ### 局域网里的 Clash（代理在另一台机器）
 
 代理跑在局域网另一台电脑 / 软路由上时：
@@ -234,11 +240,16 @@ verify_seconds=8
 - 托盘冒烟：启动后进程存活、日志无异常、第二个实例不会重复运行。
 - 守护模式：直接从执行别名启动 ChatGPT（等价于从开始菜单启动）→ 日志出现「守护模式: 检测到 ChatGPT 未走代理（Unproxied）」，`--status` 显示 `ChatGPT: Unproxied`；
 - 自动接管：开启 `--guard-auto on` 并重启托盘 → 30 秒内自动关闭直连实例并以代理方式重启，`--status` 回到 `Proxied`（`经代理=16 外部=0`，codex 走代理）；
-- `--diag`：生成约 5.7 KB 的 `diag\diag-*.txt`，包含配置、代理探测、进程、TCP 连接、Clash 状态与日志尾部；
+- `--diag`：生成 `diag\diag-*.txt`（实测约 12 KB，随连接数和未归类进程数变化），包含配置、代理探测、进程、未归类子进程（PID / 父 PID / 命令行）、TCP 连接、Clash 状态与日志尾部；
 - `--autostart on/off`：注册表 `HKCU\...\Run\ChatGptProxyTray` 写入当前 exe 路径，关闭后删除；
 - 单实例唤醒：托盘运行中再次启动或执行 `--panel`，直接唤醒置顶已有状态面板并正常退出（无模态框）；
-- `test.ps1`：一条命令跑完 10 组共 58 项冒烟测试 + 72 项纯单元测试，全部通过（0 失败）；其中夹具实测覆盖独立 `codex.exe` / `node.exe` 不计入、`Skydive.exe` 单独提示且不被关闭；
-- `test-unit.ps1`：不启动 ChatGPT、不改配置/注册表，覆盖进程名称分类、进程树归属与孤儿缓存、PID 复用/进程环、根进程选择、Clash 按源端口归属、状态统计与报告、假代理 200/407 下的 CONNECT 门禁（含 `--launch` / `--status`）；
+- `test.ps1`：一条命令跑完 10 组共 70 项冒烟测试 + 134 项纯单元测试，全部通过（0 失败）；其中夹具实测覆盖独立 `codex.exe` / `node.exe` 不计入、`Skydive.exe` 单独提示且不被关闭、伪装 `ChatGPT.exe` 的未归类子进程诊断、配置备份与保存失败保护；
+- `test-unit.ps1`：不启动 ChatGPT、不改配置/注册表，覆盖进程名称分类、进程树归属与孤儿缓存、PID 复用/进程环、根进程选择、Clash 按源端口归属、状态统计与报告、假代理 200/407 下的 CONNECT 门禁（含 `--launch` / `--status`）、配置原子保存与失败保护、未归类子进程筛选、守护 / Skydive / 托盘图标策略；
+- 2026-12-28 配置与诊断增强回归：
+  - `--guard on/off` 后生成 `config.ini.bak`；独占锁住 `config.ini` 再执行 `--guard off` 时返回 `1` 且输出「写入配置文件失败」，原配置和备份内容逐字节不变、无临时文件残留；`--guard-auto on` 一次原子写入 `enabled` 与 `auto_takeover`；
+  - 复制 `cmd.exe` 为 `ChatGPT.exe` 并拉起 `ping.exe` 的夹具：`--status` 报告 `ChatGPT: Unproxied` 与 `未归类子进程` 数量，`--diag` 列出 `conhost.exe` / `PING.EXE` 的 PID、父 PID、命令行和「未纳入本工具的走代理/泄漏统计」提示；相关进程数与 `--close` 范围不受影响；
+  - 单元测试覆盖配置备份恢复、读取 / 写入 / 替换失败、原子替换后无残留、命令行失败提示去重、未归类子进程（已知候选 / 桥接 / 独立进程 / PID 复用不误报）、守护提示 / 自动接管 / 冷却 / 代理不可用分支、Skydive 提示节流、托盘颜色与提示文字上限；
+- GitHub Actions CI：`.github/workflows/ci.yml` 在 push / pull_request 时运行 `build.ps1` 与 `test-unit.ps1`（不启动 ChatGPT、不修改系统配置，无需代理或注册表权限）；
 - 2026-12-28 归属与门禁回归：独立 `codex.exe` / `node.exe` 不再计入 ChatGPT；由 ChatGPT 拉起的 `codex.exe` / `node_repl.exe` / `node.exe` 等归入同一会话并参与关闭；`Skydive.exe` 单独出现在状态、诊断、面板和托盘提示，但不进入生命周期；代理返回 407 时 `--launch` 拒绝启动并返回失败；`--connections` 优先按源端口归属，`codex` / `node` 不再做名称回退；
 - `--connections` 与状态面板源端口反查：即使 Clash 未开启 `find-process-mode`（`metadata.process` 为空），仍通过本机 TCP 源端口精准反查全部 25/25 条 `ChatGPT.exe` / `codex.exe` 连接，完整列出域名、规则、代理链与上下行字节；
 - Session 0 隔离：本机常驻 `codex-windows-sandbox-service.exe`（Session 0 系统服务）时不再误判为直连残留；
@@ -254,6 +265,7 @@ verify_seconds=8
 - **只影响本工具启动的实例。** 从开始菜单 / 任务栏直接启动 ChatGPT 仍是直连；托盘检测到「直连」会变黄并提示「重启为代理」。
 - **不是 fail-closed 强制。** 没有防火墙/TUN 兜底，代理进程若绕过环境变量仍可能直连（本工具会把它显示为「疑似直连」但不会阻断）。需要绝对强制时，应在 Clash 侧开 TUN + 进程规则，或加防火墙规则。
 - **Skydive 只检测提示，不在代理保证或生命周期内。** `OpenAI.Codex 26.1218.6710.0` 引入了独立的 `resources\skydive\Skydive.exe`（WebRTC / STUN / TURN）。本工具会在 `--status` / `--diag` / 状态面板显示 Skydive 运行，托盘以黄色图标和提示气泡告知，但不会关闭或重启它，也不会把它算作代理成功。其 WebRTC / STUN / TURN（尤其 UDP）流量不保证经过 HTTP 代理，`--disable-quic` 和基于 TCP 的连接检测覆盖不到它，疑似直连统计也不包含 UDP/WebRTC 流量。使用屏幕 / 音频共享类功能后，建议在 Clash 侧用 TUN + 进程规则兜底检查。
+- **未归类子进程只提示，不纳入代理保证或生命周期。** ChatGPT 新版新增的辅助进程如果在工具内置名单之外，会显示在 `--status` / `--diag` / 状态面板的「未归类子进程」中，但不会计入已代理进程、连接归属、疑似直连或 `--close` 范围。这能避免误关未知进程，也意味着若新版将关键联网组件改成全新名字，它的流量暂时不会被本工具的代理统计覆盖；看到橙色提示时请先看诊断命令行，必要时在 Clash 侧用 TUN + 进程规则兜底，或等待工具补充名单。
 - **辅助进程按进程树归属，存在边界。** `node_repl.exe`、`node.exe`、`extension-host.exe`、`rg.exe` 等仅作为 ChatGPT 会话后代时才纳入状态、连接归属和关闭；先于托盘存在且无法追溯到 ChatGPT 根进程的孤儿辅助进程不会被纳入，独立运行的 Codex CLI（`codex.exe`）和普通 Node 程序也不会被误伤。浏览器扩展桥接进程 `codex-chrome-native-host.exe` 始终不参与生命周期，若它单独运行不会让状态变为「运行中」。PID 复用通过进程创建时间校验降低误判，但在极端快速复用或短命进程场景下仍可能有瞬态误差。
 - MSIX 应用升级后包路径变化不影响本工具（始终走执行别名）；若别名名称变了，改 `config.ini` 的 `alias_name`。
 - 仅支持 HTTP 代理（Clash 混合端口 / HTTP 端口）；SOCKS 未接入。
@@ -270,6 +282,8 @@ verify_seconds=8
 - 启动被取消并提示 `代理端口已监听但 CONNECT 验证失败`：检查代理能否访问 `verify_host`（默认 `chatgpt.com:443`）、是否需要认证或 UDP/QUIC 是否正常；临时可设 `verify_connect=false` 跳过出网验证（仍做端口探测）；
 - 启动后状态是「直连」：说明单实例机制复用了旧进程，用「重启为代理」；
 - 本地网关（如 magpie `127.0.0.1:3425`）报网络错误：确认 `no_proxy` 含 `127.0.0.1`。
+- 托盘或命令行提示「保存配置失败 / 写入配置文件失败」：检查 `config.ini` 是否被编辑器 / 杀毒软件占用、是否只读、目录是否可写；工具会保留原配置与 `.bak`，释放占用后重试即可。
+- 状态显示「未归类子进程: N 个」：运行 `--diag` 或点击面板上的橙色提示查看这些进程的 PID、父 PID 和命令行，确认它们是否联网、是否走代理；工具不会自动关闭它们。
 
 ## 目录结构
 
@@ -283,6 +297,7 @@ Codex_Proxy/
 ├─ LICENSE                      # MIT 许可证
 ├─ docs/releases/               # 各版本更新说明
 ├─ docs/screenshots/            # README 截图（panel.png / menu.png）
+├─ .github/workflows/ci.yml     # GitHub Actions：编译 + 纯单元测试
 ├─ .github/ISSUE_TEMPLATE/      # issue 模板（bug / feature）
 ├─ tools/CaptureMain.cs         # 开发用：重新生成 README 截图
 ├─ tests/UnitTests.cs           # 单元测试与假代理 CONNECT 夹具
@@ -298,6 +313,7 @@ Codex_Proxy/
 │  ├─ Status.cs                 # 状态聚合（代理/App/连接/泄漏/源端口反查）
 │  ├─ Panel.cs                  # 状态面板（可缩放/双缓冲/连接与规则命中列表/右键复制）
 │  ├─ TrayContext.cs            # 托盘 UI（NotifyIcon + 异步刷新 + 菜单 + 单实例唤醒）
+│  ├─ TrayPolicy.cs             # 纯策略：守护 / Skydive 提示 / 托盘颜色与提示文字
 │  └─ Program.cs                # 入口 + 命令行模式
 ├─ dist/                        # 编译输出
 └─ logs/                        # 运行时日志

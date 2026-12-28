@@ -61,6 +61,11 @@ namespace ChatGptProxyTray
                     builder.AppendLine("Skydive: 运行中（" + report.SkydiveProcesses.Count +
                                        " 个进程） — 其 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
                 }
+                if (report.UnclassifiedProcesses.Count > 0)
+                {
+                    builder.AppendLine("未归类子进程: " + report.UnclassifiedProcesses.Count +
+                                       " 个（不在已知辅助进程名单中，请确认是否走代理）");
+                }
                 builder.AppendLine("疑似直连: " + (report.HasLeak ? string.Join(", ", report.DirectRemotes.ToArray()) : "无"));
                 builder.AppendLine();
 
@@ -83,6 +88,10 @@ namespace ChatGptProxyTray
                     builder.AppendLine("提示: Skydive 的 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理；本工具不关闭 Skydive。");
                     builder.AppendLine();
                 }
+
+                builder.AppendLine("== 未归类子进程（" + report.UnclassifiedProcesses.Count + " 个） ==");
+                AppendUnclassifiedProcesses(builder, report);
+                builder.AppendLine();
 
                 if (cfg.ClashEnabled)
                 {
@@ -188,6 +197,31 @@ namespace ChatGptProxyTray
                 count++;
             }
             if (count == 0) builder.AppendLine("（没有 ESTABLISHED 连接）");
+        }
+
+        private static void AppendUnclassifiedProcesses(StringBuilder builder, StatusReport report)
+        {
+            List<ProcEntry> processes = report.UnclassifiedProcesses;
+            if (processes == null || processes.Count == 0)
+            {
+                builder.AppendLine("（无）");
+                return;
+            }
+            AppProcess.FillCommandLines(processes);
+            for (int i = 0; i < processes.Count; i++)
+            {
+                ProcEntry entry = processes[i];
+                builder.AppendLine("- pid=" + entry.Pid + " ppid=" + entry.ParentPid + " " + entry.Name);
+                if (entry.CommandLine != null && entry.CommandLine.Length > 0)
+                {
+                    builder.AppendLine("    cmd: " + Truncate(entry.CommandLine, 600));
+                }
+                else
+                {
+                    builder.AppendLine("    cmd: （无法读取命令行）");
+                }
+            }
+            builder.AppendLine("提示: 这些进程未纳入本工具的走代理/泄漏统计；请根据命令行确认其流量是否走代理。");
         }
 
         private static void AppendLogTail(StringBuilder builder, int maxLines)

@@ -28,6 +28,9 @@ namespace ChatGptProxyTray
             Run("Clash 连接按源端口归属", TestConnectionAttribution);
             Run("状态统计、Skydive 与报告", TestStatusAndReport);
             Run("CONNECT 校验与启动门禁", TestProbeAndGates);
+            Run("配置原子保存与失败保护", TestConfigProtection);
+            Run("未归类子进程诊断", TestUnclassifiedProcesses);
+            Run("守护与托盘策略", TestGuardAndTrayPolicy);
 
             Console.WriteLine();
             Console.WriteLine("== 结果: 通过 " + _passed + " 项，失败 " + _failed + " 项 ==");
@@ -126,6 +129,32 @@ namespace ChatGptProxyTray
             MethodInfo method = type.GetMethod(methodName, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
             if (method == null) throw new MissingMethodException(type.Name, methodName);
             return method.Invoke(null, arguments);
+        }
+
+        private static string UnitTestLastResultPath()
+        {
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "last-result.txt");
+        }
+
+        private static void WithSavedLastResult(Action action)
+        {
+            string lastResult = UnitTestLastResultPath();
+            byte[] prior = File.Exists(lastResult) ? File.ReadAllBytes(lastResult) : null;
+            try
+            {
+                action();
+            }
+            finally
+            {
+                if (prior != null)
+                {
+                    try { File.WriteAllBytes(lastResult, prior); } catch { }
+                }
+                else
+                {
+                    try { if (File.Exists(lastResult)) File.Delete(lastResult); } catch { }
+                }
+            }
         }
 
         private static void TestProcessNames()
@@ -452,6 +481,257 @@ namespace ChatGptProxyTray
                     try { if (File.Exists(lastResult)) File.Delete(lastResult); } catch { }
                 }
             }
+        }
+
+        private static void TestConfigProtection()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "ChatGptProxyTray-unit-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                string path = Path.Combine(root, "config.ini");
+                AppConfig cfg = AppConfig.LoadFrom(path);
+                Check("首次加载会生成默认配置", File.Exists(path) && cfg.ProxyPort == 7897 && cfg.LastError.Length == 0, cfg.LastError);
+                string original = File.ReadAllText(path, Encoding.UTF8);
+                bool multiple = cfg.SetValues(new ConfigChange[]
+                {
+                    new ConfigChange("guard", "enabled", "false"),
+                    new ConfigChange("guard", "auto_takeover", "true")
+                });
+                AppConfig reloaded = AppConfig.LoadFrom(path);
+                Check("SetValues 一次保存多个配置项", multiple && !reloaded.GuardEnabled && reloaded.GuardAutoTakeover);
+                Check("保存前自动生成原配置备份", File.Exists(path + ".bak") && File.ReadAllText(path + ".bak", Encoding.UTF8) == original);
+                Check("保存成功后无残留临时文件", Directory.GetFiles(root, "*.tmp-*").Length == 0);
+
+                string minimal = Path.Combine(root, "minimal.ini");
+                File.WriteAllText(minimal, "[guard]\r\nenabled=true\r\n", new UTF8Encoding(false));
+                AppConfig minimalCfg = AppConfig.LoadFrom(minimal);
+                bool inserted = minimalCfg.SetValue("guard", "auto_takeover", "true");
+                string minimalText = File.ReadAllText(minimal, Encoding.UTF8);
+                int sectionIndex = minimalText.IndexOf("[guard]", StringComparison.Ordinal);
+                int keyIndex = minimalText.IndexOf("auto_takeover=true", StringComparison.Ordinal);
+                Check("缺失键会插入对应节内", inserted && sectionIndex >= 0 && keyIndex > sectionIndex && AppConfig.LoadFrom(minimal).GuardAutoTakeover);
+
+                string fallback = Path.Combine(root, "fallback.ini");
+                string fallbackBackup = "[guard]\r\nenabled=false\r\nauto_takeover=true\r\n";
+                File.WriteAllText(fallback, "# broken\r\n", new UTF8Encoding(false));
+                File.WriteAllText(fallback + ".bak", fallbackBackup, new UTF8Encoding(false));
+                AppConfig fallbackCfg = AppConfig.LoadFrom(fallback);
+                bool recovered = fallbackCfg.SetValue("guard", "enabled", "true");
+                AppConfig fallbackReloaded = AppConfig.LoadFrom(fallback);
+                Check("主配置损坏时可从备份加载", !fallbackCfg.GuardEnabled && fallbackCfg.GuardAutoTakeover);
+                Check("保存时以有效备份为底稿并保留备份", recovered && fallbackReloaded.GuardEnabled && fallbackReloaded.GuardAutoTakeover &&
+                      File.ReadAllText(fallback + ".bak", Encoding.UTF8) == fallbackBackup, fallbackCfg.LastError);
+
+                string directoryTarget = Path.Combine(root, "config-dir.ini");
+                Directory.CreateDirectory(directoryTarget);
+                AppConfig directoryCfg = new AppConfig();
+                directoryCfg.ConfigPath = directoryTarget;
+                bool directorySaved = directoryCfg.SetValue("guard", "enabled", "true");
+                Check("写入失败时返回 false 并给出错误", !directorySaved && directoryCfg.LastError.Length > 0, directoryCfg.LastError);
+                Check("写入失败后清理临时文件", Directory.GetFiles(root, "*.tmp-*").Length == 0);
+
+                string lockedPath = Path.Combine(root, "locked.ini");
+                string lockedText = "# original\r\n[guard]\r\nenabled=true\r\n";
+                File.WriteAllText(lockedPath, lockedText, new UTF8Encoding(false));
+                AppConfig lockedCfg = AppConfig.LoadFrom(lockedPath);
+                bool lockedSaved;
+                int guardCode = 0;
+                string guardText = "";
+                using (FileStream exclusive = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    lockedSaved = lockedCfg.SetValue("guard", "enabled", "false");
+                    WithSavedLastResult(delegate
+                    {
+                        guardCode = Convert.ToInt32(InvokeStatic(typeof(Program), "GuardCommand", lockedCfg, new string[] { "--guard", "on" }));
+                        guardText = File.Exists(UnitTestLastResultPath()) ? File.ReadAllText(UnitTestLastResultPath(), Encoding.UTF8) : "";
+                    });
+                }
+                Check("主配置不可读且无备份时拒绝保存", !lockedSaved && lockedCfg.LastError.Length > 0, lockedCfg.LastError);
+                string writeFailureDetail = Convert.ToString(InvokeStatic(typeof(Program), "ConfigErrorText", new AppConfig { LastError = "写入配置文件失败: 目标文件只读" }));
+                Check("写入失败提示不重复前缀", writeFailureDetail == "目标文件只读", writeFailureDetail);
+                WithSavedLastResult(delegate
+                {
+                    Check("--guard 保存失败返回 1 并显示原因", guardCode == 1 && guardText.IndexOf("写入配置文件失败", StringComparison.Ordinal) >= 0, "code=" + guardCode + " text=" + guardText);
+                });
+                Check("保存失败后原配置内容保持不变", File.ReadAllText(lockedPath, Encoding.UTF8) == lockedText);
+                Check("保存失败后无备份或临时文件残留", !File.Exists(lockedPath + ".bak") && Directory.GetFiles(root, "*.tmp-*").Length == 0);
+
+                string lockedBackup = Path.Combine(root, "locked-backup.ini");
+                string lockedBackupText = "[guard]\r\nenabled=true\r\nauto_takeover=false\r\n";
+                string validBackup = "[guard]\r\nenabled=false\r\nauto_takeover=true\r\n";
+                File.WriteAllText(lockedBackup, lockedBackupText, new UTF8Encoding(false));
+                File.WriteAllText(lockedBackup + ".bak", validBackup, new UTF8Encoding(false));
+                AppConfig lockedBackupCfg = AppConfig.LoadFrom(lockedBackup);
+                bool replaceFailed;
+                using (FileStream exclusive = new FileStream(lockedBackup, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    replaceFailed = !lockedBackupCfg.SetValue("guard", "enabled", "true");
+                }
+                Check("主配置被占用无法替换时保存失败", replaceFailed && lockedBackupCfg.LastError.Length > 0, lockedBackupCfg.LastError);
+                Check("替换失败后主配置与备份均保持原样", File.ReadAllText(lockedBackup, Encoding.UTF8) == lockedBackupText &&
+                      File.ReadAllText(lockedBackup + ".bak", Encoding.UTF8) == validBackup);
+                Check("替换失败后无临时文件残留", Directory.GetFiles(root, "*.tmp-*").Length == 0);
+
+                WithSavedLastResult(delegate
+                {
+                    string autoPath = Path.Combine(root, "auto.ini");
+                    AppConfig autoCfg = AppConfig.LoadFrom(autoPath);
+                    autoCfg.GuardEnabled = false;
+                    int code = Convert.ToInt32(InvokeStatic(typeof(Program), "GuardAutoCommand", autoCfg, new string[] { "--guard-auto", "on" }));
+                    AppConfig saved = AppConfig.LoadFrom(autoPath);
+                    Check("--guard-auto on 原子写入 auto_takeover 与 enabled", code == 0 && saved.GuardEnabled && saved.GuardAutoTakeover, "code=" + code);
+                });
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch { }
+            }
+        }
+
+        private static void TestUnclassifiedProcesses()
+        {
+            DateTime t0 = new DateTime(2026, 1, 1, 12, 0, 0);
+            ProcEntry explorer = Proc(500005, 1, "explorer.exe", t0.AddMinutes(-10), "");
+            ProcEntry root = Proc(500010, 500005, "ChatGPT.exe", t0, "ChatGPT.exe --proxy-server=http://127.0.0.1:7897");
+            ProcEntry utility = Proc(500012, 500010, "ChatGPT.exe", t0.AddSeconds(1), "ChatGPT.exe --type=utility");
+            ProcEntry codex = Proc(500020, 500012, "codex.exe", t0.AddSeconds(2), "codex.exe app-server");
+            ProcEntry nodeRepl = Proc(500021, 500020, "node_repl.exe", t0.AddSeconds(3), "node_repl.exe");
+            ProcEntry bridge = Proc(500023, 500012, "codex-chrome-native-host.exe", t0.AddSeconds(2), "");
+            ProcEntry unknown = Proc(500080, 500012, "newtool.exe", t0.AddSeconds(4), "C:\\new\\newtool.exe --stdio --token=abc");
+            ProcEntry grandchild = Proc(500084, 500080, "host.exe", t0.AddSeconds(5), "C:\\new\\host.exe --serve");
+            ProcEntry unownedCodex = Proc(500082, 500005, "codex.exe", t0.AddSeconds(2), "codex.exe");
+            ProcEntry unownedUnknown = Proc(500081, 500005, "newtool.exe", t0.AddSeconds(4), "newtool.exe");
+            ProcEntry reused = Proc(500085, 500010, "newtool.exe", t0.AddSeconds(-10), "newtool.exe");
+            ProcEntry skydive = Proc(500040, 500005, "Skydive.exe", t0.AddSeconds(2), "Skydive.exe");
+
+            List<ProcEntry> candidates = new List<ProcEntry> { root, utility, codex, nodeRepl, bridge, unownedCodex };
+            List<ProcEntry> all = new List<ProcEntry>(candidates);
+            all.Add(explorer);
+            all.Add(unknown);
+            all.Add(grandchild);
+            all.Add(unownedUnknown);
+            all.Add(reused);
+            all.Add(skydive);
+
+            List<ProcEntry> owned = AppProcess.SelectOwnedProcesses(candidates, all);
+            List<ProcEntry> unclassified = AppProcess.CollectUnclassifiedProcesses(all, owned);
+            Check("未归类诊断只保留已确认 ChatGPT 后代的未知进程", PidList(unclassified) == "500080,500084", "got=" + PidList(unclassified));
+            Check("未归类诊断包含多级未知子进程", ContainsPid(unclassified, 500084) && !ContainsPid(unclassified, 500081));
+            Check("桥接/已知候选/独立/Skydive 不进入未归类", !ContainsPid(unclassified, 500023) && !ContainsPid(unclassified, 500082) && !ContainsPid(unclassified, 500040));
+            Check("PID 复用（父进程晚于子进程）不误报未归类", !ContainsPid(unclassified, 500085));
+            Check("未归类进程保持 Unknown 类型", unknown.Kind == ProcessKind.Unknown && unclassified[0].Kind == ProcessKind.Unknown);
+
+            AppConfig cfg = new AppConfig();
+            cfg.ClashEnabled = false;
+            ProxyProbeResult probe = new ProxyProbeResult();
+            probe.Port = 7897;
+            probe.PortOpen = true;
+            probe.TunnelOk = true;
+            probe.ProxyUrl = "http://127.0.0.1:7897";
+            StatusReport report = StatusEvaluator.EvaluateSynthetic(cfg, probe, owned, unclassified, new List<ProcEntry>(), new List<TcpRow>());
+            Check("状态报告保存未归类子进程列表", PidList(report.UnclassifiedProcesses) == "500080,500084");
+            Check("未归类进程不混入已归属进程", report.Processes.Count == 4 && !ContainsPid(report.Processes, 500080));
+            string reportText = (string)InvokeStatic(typeof(Program), "BuildReportText", report, cfg);
+            Check("文字状态报告提示未归类子进程数量", reportText.IndexOf("未归类子进程: 2 个", StringComparison.Ordinal) >= 0 && reportText.IndexOf("详见 --diag", StringComparison.Ordinal) >= 0, reportText);
+
+            StringBuilder diag = new StringBuilder();
+            InvokeStatic(typeof(Diag), "AppendUnclassifiedProcesses", diag, report);
+            string diagText = diag.ToString();
+            Check("诊断列出未归类进程 PID/父 PID/名称", diagText.IndexOf("- pid=500080 ppid=500012 newtool.exe", StringComparison.Ordinal) >= 0, diagText);
+            Check("诊断列出未归类进程命令行", diagText.IndexOf("cmd: C:\\new\\newtool.exe --stdio --token=abc", StringComparison.Ordinal) >= 0, diagText);
+            Check("诊断提示未归类进程未纳入代理统计", diagText.IndexOf("提示:", StringComparison.Ordinal) >= 0 && diagText.IndexOf("未纳入本工具的走代理/泄漏统计", StringComparison.Ordinal) >= 0, diagText);
+
+            StatusReport emptyReport = StatusEvaluator.EvaluateSynthetic(cfg, probe, new List<ProcEntry>(), new List<ProcEntry>(), new List<ProcEntry>(), new List<TcpRow>());
+            StringBuilder emptyDiag = new StringBuilder();
+            InvokeStatic(typeof(Diag), "AppendUnclassifiedProcesses", emptyDiag, emptyReport);
+            Check("无未归类进程时诊断输出（无）", emptyDiag.ToString().IndexOf("（无）", StringComparison.Ordinal) >= 0, emptyDiag.ToString());
+        }
+
+        private static StatusReport MakeTrayReport(AppState app, bool portOpen, bool tunnelOk, bool leak)
+        {
+            StatusReport report = new StatusReport();
+            ProxyProbeResult probe = new ProxyProbeResult();
+            probe.Port = 7897;
+            probe.PortOpen = portOpen;
+            probe.TunnelOk = tunnelOk;
+            probe.ProxyUrl = "http://127.0.0.1:7897";
+            report.Proxy = probe;
+            report.App = app;
+            if (leak)
+            {
+                report.DirectRemotes.Add("1.1.1.1:443");
+                report.DirectRemotes.Add("2.2.2.2:443");
+            }
+            return report;
+        }
+
+        private static void TestGuardAndTrayPolicy()
+        {
+            TimeSpan cool = TimeSpan.FromSeconds(GuardPolicy.CooldownSeconds);
+            TimeSpan beforeCool = TimeSpan.FromSeconds(GuardPolicy.CooldownSeconds - 1);
+            Check("守护：已代理时清除直连提示", GuardPolicy.Decide(AppState.Proxied, true, true, false, true, false, false, cool) == GuardAction.ClearNotification);
+            Check("守护：未运行时清除直连提示", GuardPolicy.Decide(AppState.NotRunning, true, true, false, true, false, false, cool) == GuardAction.ClearNotification);
+            Check("守护：代理端口不一致也会进入提示", GuardPolicy.Decide(AppState.ProxiedOtherPort, true, true, false, false, false, false, cool) == GuardAction.Notify);
+            Check("守护：关闭时只提示不接管", GuardPolicy.Decide(AppState.Unproxied, true, true, false, false, false, false, cool) == GuardAction.Notify);
+            Check("守护：开启自动接管时返回 Takeover", GuardPolicy.Decide(AppState.Unproxied, true, true, true, false, false, false, cool) == GuardAction.Takeover);
+            Check("守护：代理不可用时不提示不接管", GuardPolicy.Decide(AppState.Unproxied, false, true, true, false, false, false, cool) == GuardAction.None);
+            Check("守护：关闭守护后不提示", GuardPolicy.Decide(AppState.Unproxied, true, false, false, false, false, false, cool) == GuardAction.None);
+            Check("守护：已提示过不重复提示", GuardPolicy.Decide(AppState.Unproxied, true, true, false, true, false, false, cool) == GuardAction.None);
+            Check("守护：自动接管运行中不重入", GuardPolicy.Decide(AppState.Unproxied, true, true, true, false, true, false, cool) == GuardAction.None);
+            Check("守护：其它操作进行中不打断", GuardPolicy.Decide(AppState.Unproxied, true, true, true, false, false, true, cool) == GuardAction.None);
+            Check("守护：29 秒冷却内不提示", GuardPolicy.Decide(AppState.Unproxied, true, true, false, false, false, false, beforeCool) == GuardAction.None);
+            Check("守护：30 秒冷却后可提示", GuardPolicy.Decide(AppState.Unproxied, true, true, false, false, false, false, cool) == GuardAction.Notify);
+            Check("守护：代理不可用不消耗提示状态，恢复后仍可提示", GuardPolicy.Decide(AppState.Unproxied, false, true, false, false, false, false, cool) == GuardAction.None &&
+                  GuardPolicy.Decide(AppState.Unproxied, true, true, false, false, false, false, cool) == GuardAction.Notify);
+
+            TimeSpan quiet = TimeSpan.FromSeconds(SkydivePolicy.BalloonQuietSeconds);
+            TimeSpan beforeQuiet = TimeSpan.FromSeconds(SkydivePolicy.BalloonQuietSeconds - 1);
+            Check("Skydive：停止后清除已提示状态", SkydivePolicy.Decide(false, true, false, false, TimeSpan.Zero) == SkydiveAction.ClearNotification);
+            Check("Skydive：已提示过不重复提示", SkydivePolicy.Decide(true, true, false, false, quiet) == SkydiveAction.None);
+            Check("Skydive：8 秒内避免气泡连发", SkydivePolicy.Decide(true, false, false, false, beforeQuiet) == SkydiveAction.None);
+            Check("Skydive：8 秒后可提示", SkydivePolicy.Decide(true, false, false, false, quiet) == SkydiveAction.Notify);
+            Check("Skydive：其它操作中不提示", SkydivePolicy.Decide(true, false, true, false, quiet) == SkydiveAction.None);
+            Check("Skydive：自动接管中不提示", SkydivePolicy.Decide(true, false, false, true, quiet) == SkydiveAction.None);
+
+            TrayVisual nullVisual = TrayPolicy.Describe(null);
+            Check("托盘：空报告为灰色且无提示文字", nullVisual.Color == TrayColor.Gray && nullVisual.Tooltip.Length == 0);
+            TrayVisual portDown = TrayPolicy.Describe(MakeTrayReport(AppState.Proxied, false, false, false));
+            Check("托盘：Clash 不可用为红色", portDown.Color == TrayColor.Red && portDown.Tooltip == "Clash :7897 不可用", portDown.Tooltip);
+            TrayVisual leak = TrayPolicy.Describe(MakeTrayReport(AppState.Proxied, true, true, true));
+            Check("托盘：代理模式疑似直连为红色并带数量", leak.Color == TrayColor.Red && leak.Tooltip == "代理模式下检测到疑似直连 2 条", leak.Tooltip);
+            TrayVisual tunnelFail = TrayPolicy.Describe(MakeTrayReport(AppState.Proxied, true, false, false));
+            Check("托盘：CONNECT 验证失败为黄色", tunnelFail.Color == TrayColor.Yellow && tunnelFail.Tooltip == "Clash :7897 端口通但出网验证失败", tunnelFail.Tooltip);
+            TrayVisual proxied = TrayPolicy.Describe(MakeTrayReport(AppState.Proxied, true, true, false));
+            Check("托盘：已代理为绿色", proxied.Color == TrayColor.Green && proxied.Tooltip == "ChatGPT 已走代理 :7897", proxied.Tooltip);
+            TrayVisual otherPort = TrayPolicy.Describe(MakeTrayReport(AppState.ProxiedOtherPort, true, true, false));
+            Check("托盘：代理端口不一致为黄色", otherPort.Color == TrayColor.Yellow && otherPort.Tooltip == "ChatGPT 代理端口不一致", otherPort.Tooltip);
+            TrayVisual direct = TrayPolicy.Describe(MakeTrayReport(AppState.Unproxied, true, true, false));
+            Check("托盘：直连为黄色", direct.Color == TrayColor.Yellow && direct.Tooltip == "ChatGPT 直连中 · 右键重启", direct.Tooltip);
+            TrayVisual runningNone = TrayPolicy.Describe(MakeTrayReport(AppState.NotRunning, true, true, false));
+            Check("托盘：未运行且代理可用为灰色", runningNone.Color == TrayColor.Gray && runningNone.Tooltip == "ChatGPT 未运行 · Clash :7897", runningNone.Tooltip);
+
+            StatusReport skyGreen = MakeTrayReport(AppState.Proxied, true, true, false);
+            skyGreen.SkydiveProcesses.Add(Proc(600010, 1, "Skydive.exe", DateTime.Now, ""));
+            TrayVisual skyGreenVisual = TrayPolicy.Describe(skyGreen);
+            Check("托盘：Skydive 覆盖绿色为黄色并说明风险", skyGreenVisual.Color == TrayColor.Yellow &&
+                  skyGreenVisual.Tooltip == "ChatGPT 已走代理 · Skydive 运行中（WebRTC 可能直连）", skyGreenVisual.Tooltip);
+            StatusReport skyGray = MakeTrayReport(AppState.NotRunning, true, true, false);
+            skyGray.SkydiveProcesses.Add(Proc(600011, 1, "Skydive.exe", DateTime.Now, ""));
+            TrayVisual skyGrayVisual = TrayPolicy.Describe(skyGray);
+            Check("托盘：未运行但 Skydive 运行时提示黄色", skyGrayVisual.Color == TrayColor.Yellow &&
+                  skyGrayVisual.Tooltip == "ChatGPT 未运行 · Skydive 运行中（WebRTC 可能直连）", skyGrayVisual.Tooltip);
+            StatusReport skyDirect = MakeTrayReport(AppState.Unproxied, true, true, false);
+            skyDirect.SkydiveProcesses.Add(Proc(600012, 1, "Skydive.exe", DateTime.Now, ""));
+            TrayVisual skyDirectVisual = TrayPolicy.Describe(skyDirect);
+            Check("托盘：直连时追加 Skydive 风险说明", skyDirectVisual.Color == TrayColor.Yellow &&
+                  skyDirectVisual.Tooltip.IndexOf("Skydive 运行中", StringComparison.Ordinal) > 0, skyDirectVisual.Tooltip);
+            StatusReport skyRed = MakeTrayReport(AppState.Proxied, false, false, false);
+            skyRed.SkydiveProcesses.Add(Proc(600013, 1, "Skydive.exe", DateTime.Now, ""));
+            TrayVisual skyRedVisual = TrayPolicy.Describe(skyRed);
+            Check("托盘：红色告警不会被 Skydive 降级", skyRedVisual.Color == TrayColor.Red && skyRedVisual.Tooltip.Length <= TrayPolicy.MaxTooltipLength, skyRedVisual.Tooltip);
+            Check("托盘：提示文字不超过 62 字符上限", TrayPolicy.MaxTooltipLength == 62 &&
+                  portDown.Tooltip.Length <= 62 && leak.Tooltip.Length <= 62 && skyGreenVisual.Tooltip.Length <= 62 && skyGrayVisual.Tooltip.Length <= 62);
         }
 
         private sealed class FakeProxy : IDisposable

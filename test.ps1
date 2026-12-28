@@ -102,6 +102,7 @@ Assert-True '诊断文件存在' (($null -ne $diagFile) -and (Test-Path $diagFil
 if ($diagFile -and (Test-Path $diagFile)) {
     $diagText = Get-Content $diagFile -Encoding UTF8 -Raw
     Assert-True '诊断含配置/状态/日志段' (($diagText -match '== 配置 ==') -and ($diagText -match '== 代理与状态 ==') -and ($diagText -match '== 日志尾部'))
+    Assert-True '诊断含未归类子进程段' ($diagText -match '== 未归类子进程（\d+ 个） ==')
 }
 
 Write-Host ''
@@ -123,6 +124,22 @@ Assert-True '--guard-auto off exit=0' ($r.ExitCode -eq 0)
 Assert-True 'guard.auto_takeover=false 已写入' ((Get-IniValue $distConfig 'guard' 'auto_takeover') -eq 'false')
 $guardSectionCount = ([regex]::Matches((Get-Content $distConfig -Encoding UTF8 -Raw), '(?m)^\[guard\]\s*$')).Count
 Assert-True 'config.ini 未出现重复 [guard] 节' ($guardSectionCount -eq 1) ('count=' + $guardSectionCount)
+Assert-True '--guard 保存后生成 config.ini.bak' (Test-Path ($distConfig + '.bak'))
+Assert-True '配置备份保留 [guard] 段' ((Get-Content ($distConfig + '.bak') -Encoding UTF8 -Raw) -match '\[guard\]')
+
+$configBeforeFailure = [System.IO.File]::ReadAllText($distConfig, [System.Text.Encoding]::UTF8)
+$backupBeforeFailure = [System.IO.File]::ReadAllText($distConfig + '.bak', [System.Text.Encoding]::UTF8)
+$configLock = New-Object System.IO.FileStream($distConfig, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+try {
+    $r = Invoke-Cli @('--guard', 'off')
+}
+finally {
+    $configLock.Dispose()
+}
+Assert-True '--guard 保存失败 exit=1' ($r.ExitCode -eq 1) ('exit=' + $r.ExitCode + ' text=' + $r.Text)
+Assert-True '--guard 保存失败提示写入配置文件失败' ($r.Text -match '写入配置文件失败')
+Assert-True '--guard 保存失败不破坏原配置' ([System.IO.File]::ReadAllText($distConfig, [System.Text.Encoding]::UTF8) -eq $configBeforeFailure)
+Assert-True '--guard 保存失败不破坏配置备份' ([System.IO.File]::ReadAllText($distConfig + '.bak', [System.Text.Encoding]::UTF8) -eq $backupBeforeFailure)
 
 Write-Host ''
 Write-Host '== 6/10 开机自启（HKCU Run） ==' -ForegroundColor Cyan
@@ -203,6 +220,7 @@ else {
     $fixtureDir = Join-Path $env:TEMP ('ChatGptProxyTray-test-' + $PID)
     $ping = Join-Path $env:WINDIR 'System32\ping.exe'
     $fixtureProcs = @()
+    $extraPids = @()
     try {
         New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
         foreach ($fixtureName in @('codex.exe', 'node.exe', 'skydive.exe')) {
@@ -251,8 +269,31 @@ else {
         Assert-True '--close 无 ChatGPT 时安全返回且不涉及 Skydive' ($r.Text -match 'ChatGPT 未运行|剩余相关进程 0 个') $r.Text
         $r = Invoke-Cli @('--status')
         Assert-True '夹具测试后 ChatGPT 仍为 NotRunning' ($r.Text -match 'ChatGPT: NotRunning（0 个相关进程）') $r.Text
+
+        Copy-Item -Path (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination (Join-Path $fixtureDir 'ChatGPT.exe') -Force
+        $fakeChat = Start-Process -FilePath (Join-Path $fixtureDir 'ChatGPT.exe') -ArgumentList @('/c', 'ping', '-n', '120', '127.0.0.1') -WindowStyle Hidden -PassThru
+        $fixtureProcs += $fakeChat
+        Start-Sleep -Seconds 2
+        $unknownChild = Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $fakeChat.Id) | Where-Object { $_.Name -eq 'PING.EXE' } | Select-Object -First 1
+        if ($unknownChild) { $extraPids += [int]$unknownChild.ProcessId }
+        Assert-True '伪装 ChatGPT 主进程存活' (-not $fakeChat.HasExited)
+        $r = Invoke-Cli @('--status')
+        Assert-True '伪装 ChatGPT 主进程被识别为 Unproxied' ($r.Text -match 'ChatGPT: Unproxied') $r.Text
+        Assert-True '状态报告提示未归类子进程数量' ($r.Text -match '未归类子进程: [1-9]\d* 个') $r.Text
+        $r = Invoke-Cli @('--diag')
+        $diagFile = $null
+        if ($r.Text -match '诊断报告已生成: (.+\.txt)') { $diagFile = $Matches[1].Trim() }
+        if ($diagFile -and (Test-Path $diagFile)) {
+            $diagText = Get-Content $diagFile -Encoding UTF8 -Raw
+            $unknownListed = ($null -ne $unknownChild) -and ($diagText -match ('(?m)^- pid=' + $unknownChild.ProcessId + ' ppid=' + $fakeChat.Id + ' PING\.EXE\s*$'))
+            Assert-True '诊断报告列出未归类子进程段与命中' (($diagText -match '== 未归类子进程（[1-9]\d* 个） ==') -and $unknownListed) $diagFile
+            Assert-True '诊断报告含未归类进程命令行与提示' (($diagText -match 'cmd: ping\s+-n 120 127\.0\.0\.1') -and ($diagText -match '未纳入本工具的走代理/泄漏统计')) $diagFile
+        }
     }
     finally {
+        foreach ($extraPid in $extraPids) {
+            try { Stop-Process -Id $extraPid -Force -ErrorAction SilentlyContinue } catch { }
+        }
         foreach ($fixtureProc in $fixtureProcs) {
             try {
                 if (-not $fixtureProc.HasExited) { Stop-Process -Id $fixtureProc.Id -Force -ErrorAction SilentlyContinue }
@@ -271,12 +312,12 @@ Get-Process ChatGptProxyTray -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 
 $lineBefore = 0
-if (Test-Path $logFile) { $lineBefore = (Get-Content $logFile).Count }
+if (Test-Path $logFile) { $lineBefore = (Get-Content $logFile -Encoding UTF8).Count }
 $panel = Start-Process -FilePath $exe -ArgumentList @('--panel') -PassThru
 Start-Sleep -Seconds 5
 Assert-True '状态面板进程存活' (-not $panel.HasExited)
 $newLog = ''
-if (Test-Path $logFile) { $newLog = ((Get-Content $logFile | Select-Object -Skip $lineBefore) -join "`n") }
+if (Test-Path $logFile) { $newLog = ((Get-Content $logFile -Encoding UTF8 | Select-Object -Skip $lineBefore) -join "`n") }
 Assert-True '日志记录状态面板已打开' ($newLog -match '状态面板已打开')
 Assert-True '面板已拉取连接列表' ($newLog -match '面板连接已更新')
 Stop-Process -Id $panel.Id -Force -ErrorAction SilentlyContinue
@@ -286,14 +327,14 @@ Start-Sleep -Milliseconds 800
 
 $original = Get-Content $distConfig -Encoding UTF8 -Raw
 $lineBefore = 0
-if (Test-Path $logFile) { $lineBefore = (Get-Content $logFile).Count }
+if (Test-Path $logFile) { $lineBefore = (Get-Content $logFile -Encoding UTF8).Count }
 $tray = Start-Process -FilePath $exe -PassThru
 Start-Sleep -Seconds 4
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($distConfig, $original.Replace('refresh_seconds=3', 'refresh_seconds=6'), $utf8)
 Start-Sleep -Seconds 6
 $newLog = ''
-if (Test-Path $logFile) { $newLog = ((Get-Content $logFile | Select-Object -Skip $lineBefore) -join "`n") }
+if (Test-Path $logFile) { $newLog = ((Get-Content $logFile -Encoding UTF8 | Select-Object -Skip $lineBefore) -join "`n") }
 Assert-True '修改 config.ini 后自动热重载' ($newLog -match '配置已重新加载')
 [System.IO.File]::WriteAllText($distConfig, $original, $utf8)
 Start-Sleep -Seconds 3

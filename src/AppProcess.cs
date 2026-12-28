@@ -142,6 +142,15 @@ namespace ChatGptProxyTray
 
         public static List<ProcEntry> Query()
         {
+            List<ProcEntry> ignored;
+            return QueryWithUnclassified(out ignored);
+        }
+
+        // 同时返回当前 ChatGPT 进程树中“不属于已知类别”的子进程，便于发现新版本
+        // 新增的辅助进程（例如新的 node/REPL/工具宿主），避免它们悄悄绕过代理验证。
+        public static List<ProcEntry> QueryWithUnclassified(out List<ProcEntry> unclassified)
+        {
+            unclassified = new List<ProcEntry>();
             Dictionary<int, ProcEntry> snapshot;
             TrySnapshotProcessTree(out snapshot);
             Dictionary<int, LiveProcInfo> live = new Dictionary<int, LiveProcInfo>();
@@ -190,7 +199,7 @@ namespace ChatGptProxyTray
             catch (Exception ex)
             {
                 Log.Warn("枚举进程失败: " + ex.Message);
-                return QueryWmiFallback();
+                return QueryWmiFallback(out unclassified);
             }
 
             if (live.Count == 0)
@@ -282,6 +291,7 @@ namespace ChatGptProxyTray
             }
 
             result = SelectOwnedProcesses(candidates, allProcs);
+            unclassified = CollectUnclassifiedProcesses(allProcs, result);
             lock (CacheSync)
             {
                 for (int i = 0; i < candidates.Count; i++)
@@ -291,6 +301,78 @@ namespace ChatGptProxyTray
                 }
             }
             return result;
+        }
+
+        public static List<ProcEntry> CollectUnclassifiedProcesses(List<ProcEntry> allProcesses, List<ProcEntry> owned)
+        {
+            List<ProcEntry> result = new List<ProcEntry>();
+            if (allProcesses == null || allProcesses.Count == 0) return result;
+            HashSet<int> ownedPids = new HashSet<int>();
+            if (owned != null)
+            {
+                for (int i = 0; i < owned.Count; i++)
+                {
+                    if (owned[i] != null) ownedPids.Add(owned[i].Pid);
+                }
+            }
+            for (int i = 0; i < allProcesses.Count; i++)
+            {
+                ProcEntry entry = allProcesses[i];
+                if (entry == null || entry.Pid == SelfPid || ownedPids.Contains(entry.Pid)) continue;
+                if (IsSkydiveProcessName(entry.Name) || IsChatGptProcessName(entry.Name)) continue;
+                // 已知候选进程若未通过归属校验，不当成“新辅助进程”重复报告
+                if (GetCandidateKind(entry.Name).HasValue) continue;
+                if (!HasChatGptAncestor(entry, allProcesses)) continue;
+                result.Add(entry);
+            }
+            result.Sort(delegate(ProcEntry left, ProcEntry right) { return left.Pid.CompareTo(right.Pid); });
+            return result;
+        }
+
+        // 诊断时按需补全命令行；普通状态轮询不调用，避免频繁 WMI 查询拖慢托盘刷新
+        public static void FillCommandLines(List<ProcEntry> processes)
+        {
+            if (processes == null || processes.Count == 0) return;
+            const int batchSize = 32;
+            for (int offset = 0; offset < processes.Count; offset += batchSize)
+            {
+                int count = Math.Min(batchSize, processes.Count - offset);
+                StringBuilder query = new StringBuilder("SELECT ProcessId, CommandLine FROM Win32_Process WHERE ");
+                for (int i = 0; i < count; i++)
+                {
+                    if (i > 0) query.Append(" OR ");
+                    query.Append("ProcessId=").Append(processes[offset + i].Pid.ToString(CultureInfo.InvariantCulture));
+                }
+                try
+                {
+                    using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(query.ToString()))
+                    {
+                        using (ManagementObjectCollection results = searcher.Get())
+                        {
+                            foreach (ManagementObject item in results)
+                            {
+                                using (item)
+                                {
+                                    int pid = Convert.ToInt32(item["ProcessId"], CultureInfo.InvariantCulture);
+                                    string commandLine = Convert.ToString(item["CommandLine"]) ?? "";
+                                    for (int i = 0; i < processes.Count; i++)
+                                    {
+                                        if (processes[i].Pid == pid)
+                                        {
+                                            processes[i].CommandLine = commandLine;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("WMI 查询未归类进程命令行失败: " + ex.Message);
+                }
+            }
         }
 
         private static bool TrySnapshotProcessTree(out Dictionary<int, ProcEntry> entries)
@@ -516,8 +598,9 @@ namespace ChatGptProxyTray
             }
         }
 
-        private static List<ProcEntry> QueryWmiFallback()
+        private static List<ProcEntry> QueryWmiFallback(out List<ProcEntry> unclassified)
         {
+            unclassified = new List<ProcEntry>();
             List<ProcEntry> candidates = new List<ProcEntry>();
             List<ProcEntry> allProcs = new List<ProcEntry>();
             try
@@ -553,6 +636,7 @@ namespace ChatGptProxyTray
                     }
                 }
                 List<ProcEntry> owned = SelectOwnedProcesses(candidates, allProcs);
+                unclassified = CollectUnclassifiedProcesses(allProcs, owned);
                 lock (CacheSync)
                 {
                     ProcCache.Clear();

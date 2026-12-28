@@ -24,6 +24,7 @@ namespace ChatGptProxyTray
         private readonly Label _labelApp;
         private readonly Label _labelConnections;
         private readonly Label _labelSkydive;
+        private readonly Label _labelUnclassified;
         private readonly Label _labelClash;
         private readonly Label _labelGuard;
         private readonly Label _labelStatus;
@@ -42,11 +43,11 @@ namespace ChatGptProxyTray
             Text = "ChatGPT 代理助手 · 状态面板";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
-            MinimumSize = new Size(760, 480);
+            MinimumSize = new Size(760, 504);
             MaximizeBox = true;
             MinimizeBox = true;
             ShowInTaskbar = true;
-            ClientSize = new Size(820, 566);
+            ClientSize = new Size(820, 590);
             Font = new Font("Microsoft YaHei UI", 9f);
             try
             {
@@ -63,12 +64,16 @@ namespace ChatGptProxyTray
             _labelGuard = AddLabel(12, 108, 796);
             _labelSkydive = AddLabel(12, 132, 796);
             _labelSkydive.ForeColor = Color.FromArgb(180, 83, 9);
+            _labelUnclassified = AddLabel(12, 156, 796);
+            _labelUnclassified.ForeColor = Color.FromArgb(180, 83, 9);
+            _labelUnclassified.Cursor = Cursors.Hand;
+            _labelUnclassified.Click += OnDiag;
 
-            Label caption = AddLabel(12, 156, 796);
+            Label caption = AddLabel(12, 180, 796);
             caption.Text = "连接与规则命中（来自 Clash /connections，只显示 ChatGPT 相关进程的活跃连接；右键可复制）";
 
             _list = new BufferedListView();
-            _list.Location = new Point(12, 178);
+            _list.Location = new Point(12, 202);
             _list.Size = new Size(796, 296);
             _list.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             _list.View = View.Details;
@@ -85,16 +90,16 @@ namespace ChatGptProxyTray
             _list.ContextMenuStrip = BuildListMenu();
             Controls.Add(_list);
 
-            _labelStatus = AddLabel(12, 486, 796);
+            _labelStatus = AddLabel(12, 510, 796);
             _labelStatus.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
 
-            Button refresh = AddButton("刷新连接", 12, 512, 90);
-            _buttonStart = AddButton("启动 ChatGPT", 110, 512, 118);
-            _buttonRestart = AddButton("重启为代理", 236, 512, 108);
-            _buttonClose = AddButton("关闭 ChatGPT", 352, 512, 108);
-            Button diag = AddButton("生成诊断", 468, 512, 90);
-            Button logs = AddButton("打开日志", 566, 512, 90);
-            Button closePanel = AddButton("关闭面板", 718, 512, 90);
+            Button refresh = AddButton("刷新连接", 12, 536, 90);
+            _buttonStart = AddButton("启动 ChatGPT", 110, 536, 118);
+            _buttonRestart = AddButton("重启为代理", 236, 536, 108);
+            _buttonClose = AddButton("关闭 ChatGPT", 352, 536, 108);
+            Button diag = AddButton("生成诊断", 468, 536, 90);
+            Button logs = AddButton("打开日志", 566, 536, 90);
+            Button closePanel = AddButton("关闭面板", 718, 536, 90);
             closePanel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
 
             refresh.Click += OnRefreshConnections;
@@ -211,6 +216,7 @@ namespace ChatGptProxyTray
             {
                 _labelProxy.Text = "代理: 正在检测…";
                 _labelSkydive.Text = "";
+                _labelUnclassified.Text = "";
                 return;
             }
 
@@ -239,6 +245,10 @@ namespace ChatGptProxyTray
             {
                 _labelSkydive.Text = "";
             }
+            int unclassifiedCount = report.UnclassifiedProcesses != null ? report.UnclassifiedProcesses.Count : 0;
+            _labelUnclassified.Text = unclassifiedCount > 0
+                ? "⚠ 未归类子进程: " + unclassifiedCount + " 个 — 不在已知辅助进程名单中，点击生成诊断并查看命令行"
+                : "";
 
             string connections = "连接: 经代理 " + report.ProxiedConnections + "  ·  本地回环 " + report.LoopbackConnections + "  ·  外部直连 " + report.ExternalConnections;
             if (report.HasLeak) connections += "   ⚠ " + string.Join(", ", report.DirectRemotes.ToArray());

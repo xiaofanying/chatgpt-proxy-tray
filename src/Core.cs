@@ -71,6 +71,20 @@ namespace ChatGptProxyTray
         }
     }
 
+    internal sealed class ConfigChange
+    {
+        public string Section;
+        public string Key;
+        public string Value;
+
+        public ConfigChange(string section, string key, string value)
+        {
+            Section = section;
+            Key = key;
+            Value = value;
+        }
+    }
+
     internal sealed class AppConfig
     {
         public string ProxyHost = "127.0.0.1";
@@ -94,6 +108,12 @@ namespace ChatGptProxyTray
         public int RefreshSeconds = 3;
         public int VerifySeconds = 8;
         public string ConfigPath = "";
+        public string LastError = "";
+
+        public string BackupPath
+        {
+            get { return ConfigPath + ".bak"; }
+        }
 
         public string BuildProxyUrl(int port)
         {
@@ -160,40 +180,208 @@ namespace ChatGptProxyTray
 
         public static AppConfig Load()
         {
-            AppConfig cfg = new AppConfig();
             string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.ini");
+            return LoadFrom(path);
+        }
+
+        internal static AppConfig LoadFrom(string path)
+        {
+            AppConfig cfg = new AppConfig();
             cfg.ConfigPath = path;
+            string backupPath = path + ".bak";
+            bool primaryExists = File.Exists(path);
+            bool backupExists = File.Exists(backupPath);
+
+            if (!primaryExists && !backupExists)
+            {
+                string createError = CreateDefaultConfig(path);
+                if (createError.Length > 0)
+                {
+                    cfg.LastError = createError;
+                    Log.Warn(createError);
+                }
+                else
+                {
+                    Log.Info("已生成默认配置: " + path);
+                }
+                return cfg;
+            }
+
+            string primaryText = null;
+            string primaryError = "";
+            bool primaryRead = primaryExists && TryReadText(path, out primaryText, out primaryError);
+            if (primaryRead && HasConfigEntries(primaryText))
+            {
+                ParseConfig(cfg, primaryText);
+                return cfg;
+            }
+
+            string backupText = null;
+            string backupError = "";
+            bool backupRead = backupExists && TryReadText(backupPath, out backupText, out backupError);
+            if (backupRead && HasConfigEntries(backupText))
+            {
+                Log.Warn("主配置缺失或无效，已从备份加载: " + backupPath);
+                ParseConfig(cfg, backupText);
+                string restoreError;
+                if (WriteTextAtomic(path, backupText, false, out restoreError))
+                {
+                    Log.Info("已从备份恢复主配置: " + path);
+                }
+                else
+                {
+                    Log.Warn("从备份恢复主配置失败: " + restoreError);
+                }
+                return cfg;
+            }
+
+            if (primaryRead)
+            {
+                ParseConfig(cfg, primaryText);
+                return cfg;
+            }
+
+            if (!primaryExists)
+            {
+                string createError = CreateDefaultConfig(path);
+                if (createError.Length > 0)
+                {
+                    cfg.LastError = createError;
+                    Log.Warn(createError);
+                }
+                else
+                {
+                    Log.Warn("配置备份不可用，已生成默认配置: " + path);
+                }
+                return cfg;
+            }
+
+            cfg.LastError = "读取配置文件失败: " + primaryError;
+            Log.Error("读取配置失败，使用默认配置: " + primaryError);
+            return cfg;
+        }
+
+        private static void ParseConfig(AppConfig cfg, string text)
+        {
+            string section = "";
+            foreach (string rawLine in SplitLines(text))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                if (line.StartsWith("[") && line.EndsWith("]"))
+                {
+                    section = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
+                    continue;
+                }
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string value = line.Substring(eq + 1).Trim();
+                ApplyValue(cfg, section + "." + key, value);
+            }
+        }
+
+        private static bool HasConfigEntries(string text)
+        {
+            foreach (string rawLine in SplitLines(text))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                if (line.StartsWith("[") && line.EndsWith("]")) continue;
+                int eq = line.IndexOf('=');
+                if (eq > 0) return true;
+            }
+            return false;
+        }
+
+        private static List<string> SplitLines(string text)
+        {
+            List<string> lines = new List<string>();
+            if (string.IsNullOrEmpty(text)) return lines;
+            lines.AddRange(text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'));
+            if (lines.Count > 0 && lines[lines.Count - 1].Length == 0) lines.RemoveAt(lines.Count - 1);
+            return lines;
+        }
+
+        private static string JoinLines(List<string> lines)
+        {
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < lines.Count; i++)
+            {
+                builder.Append(lines[i]).Append("\r\n");
+            }
+            return builder.ToString();
+        }
+
+        private static string CreateDefaultConfig(string path)
+        {
+            string error;
+            if (WriteTextAtomic(path, DefaultContent, false, out error)) return "";
+            return "创建默认配置失败: " + error;
+        }
+
+        private static bool TryReadText(string path, out string text, out string error)
+        {
+            text = null;
+            error = "";
             try
             {
-                if (!File.Exists(path))
-                {
-                    File.WriteAllText(path, DefaultContent, Utf8NoBom);
-                    Log.Info("已生成默认配置: " + path);
-                    return cfg;
-                }
-
-                string section = "";
-                foreach (string rawLine in File.ReadAllLines(path, Encoding.UTF8))
-                {
-                    string line = rawLine.Trim();
-                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
-                    if (line.StartsWith("[") && line.EndsWith("]"))
-                    {
-                        section = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
-                        continue;
-                    }
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string key = line.Substring(0, eq).Trim().ToLowerInvariant();
-                    string value = line.Substring(eq + 1).Trim();
-                    ApplyValue(cfg, section + "." + key, value);
-                }
+                text = File.ReadAllText(path, Encoding.UTF8);
+                return true;
             }
             catch (Exception ex)
             {
-                Log.Error("读取配置失败，使用默认配置", ex);
+                error = ex.Message;
+                return false;
             }
-            return cfg;
+        }
+
+        private static bool WriteTextAtomic(string path, string content, bool backupExisting, out string error)
+        {
+            error = "";
+            string tempPath = null;
+            try
+            {
+                string directory = Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(directory)) directory = ".";
+                Directory.CreateDirectory(directory);
+                tempPath = Path.Combine(directory, Path.GetFileName(path) + ".tmp-" + Guid.NewGuid().ToString("N"));
+                byte[] bytes = Utf8NoBom.GetBytes(content ?? "");
+                using (FileStream stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+                if (File.Exists(path))
+                {
+                    string backupPath = backupExisting ? path + ".bak" : null;
+                    File.Replace(tempPath, path, backupPath, true);
+                }
+                else
+                {
+                    File.Move(tempPath, path);
+                }
+                tempPath = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (tempPath != null)
+                {
+                    try
+                    {
+                        if (File.Exists(tempPath)) File.Delete(tempPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
         private static void ApplyValue(AppConfig cfg, string key, string value)
@@ -265,60 +453,141 @@ namespace ChatGptProxyTray
 
         public bool SetValue(string section, string key, string value)
         {
+            return SetValues(new ConfigChange[] { new ConfigChange(section, key, value) });
+        }
+
+        internal bool SetValues(ConfigChange[] changes)
+        {
             try
             {
-                if (!File.Exists(ConfigPath))
+                LastError = "";
+                if (changes == null || changes.Length == 0) return true;
+                List<string> lines;
+                bool usedBackup;
+                string readError;
+                if (!TryReadForUpdate(out lines, out usedBackup, out readError))
                 {
-                    File.WriteAllText(ConfigPath, DefaultContent, Utf8NoBom);
+                    LastError = readError;
+                    Log.Error("保存配置失败: " + readError);
+                    return false;
                 }
-                List<string> lines = new List<string>(File.ReadAllLines(ConfigPath, Encoding.UTF8));
-                bool inSection = false;
-                bool sectionFound = false;
-                int sectionInsertIndex = -1;
-                bool found = false;
-                for (int i = 0; i < lines.Count; i++)
+                for (int i = 0; i < changes.Length; i++)
                 {
-                    string line = lines[i].Trim();
-                    if (line.StartsWith("[") && line.EndsWith("]"))
-                    {
-                        inSection = line.Substring(1, line.Length - 2).Trim().Equals(section, StringComparison.OrdinalIgnoreCase);
-                        if (inSection)
-                        {
-                            sectionFound = true;
-                            sectionInsertIndex = i + 1;
-                        }
-                        continue;
-                    }
-                    if (!inSection) continue;
-                    if (line.Length > 0) sectionInsertIndex = i + 1;
-                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    if (!line.Substring(0, eq).Trim().Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
-                    lines[i] = key + "=" + value;
-                    found = true;
-                    break;
+                    ConfigChange change = changes[i];
+                    if (change != null) ApplyChangeToLines(lines, change.Section, change.Key, change.Value);
                 }
-                if (!found)
+                string writeError;
+                if (!WriteTextAtomic(ConfigPath, JoinLines(lines), !usedBackup, out writeError))
                 {
-                    if (sectionFound && sectionInsertIndex >= 0 && sectionInsertIndex <= lines.Count)
-                    {
-                        lines.Insert(sectionInsertIndex, key + "=" + value);
-                    }
-                    else
-                    {
-                        if (lines.Count > 0 && lines[lines.Count - 1].Trim().Length > 0) lines.Add("");
-                        lines.Add("[" + section + "]");
-                        lines.Add(key + "=" + value);
-                    }
+                    LastError = "写入配置文件失败: " + writeError;
+                    Log.Error("保存配置失败: " + writeError);
+                    return false;
                 }
-                File.WriteAllLines(ConfigPath, lines.ToArray(), Utf8NoBom);
                 return true;
             }
             catch (Exception ex)
             {
-                Log.Error("写入配置文件失败", ex);
+                LastError = "写入配置文件失败: " + ex.Message;
+                Log.Error("保存配置失败", ex);
                 return false;
+            }
+        }
+
+        private bool TryReadForUpdate(out List<string> lines, out bool usedBackup, out string error)
+        {
+            lines = null;
+            usedBackup = false;
+            error = "";
+            bool primaryExists = File.Exists(ConfigPath);
+            string primaryText = null;
+            string primaryError = "";
+            bool primaryRead = primaryExists && TryReadText(ConfigPath, out primaryText, out primaryError);
+            if (primaryRead && HasConfigEntries(primaryText))
+            {
+                lines = SplitLines(primaryText);
+                return true;
+            }
+
+            string backupPath = BackupPath;
+            bool backupExists = File.Exists(backupPath);
+            string backupText = null;
+            string backupError = "";
+            bool backupRead = backupExists && TryReadText(backupPath, out backupText, out backupError);
+            if (backupRead && HasConfigEntries(backupText))
+            {
+                usedBackup = true;
+                lines = SplitLines(backupText);
+                Log.Warn("主配置无效或不可用，保存时以备份为底稿");
+                return true;
+            }
+
+            if (primaryRead)
+            {
+                lines = SplitLines(primaryText);
+                return true;
+            }
+
+            if (!primaryExists)
+            {
+                if (backupExists && !backupRead)
+                {
+                    error = "读取配置备份失败: " + backupError;
+                    return false;
+                }
+                lines = SplitLines(DefaultContent);
+                return true;
+            }
+
+            error = "读取配置文件失败: " + primaryError;
+            if (backupExists)
+            {
+                if (!backupRead) error += "；读取配置备份失败: " + backupError;
+                else error += "；配置备份缺少有效配置项";
+            }
+            return false;
+        }
+
+        private static void ApplyChangeToLines(List<string> lines, string section, string key, string value)
+        {
+            bool inSection = false;
+            bool sectionFound = false;
+            int sectionInsertIndex = -1;
+            bool found = false;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.StartsWith("[") && line.EndsWith("]"))
+                {
+                    inSection = line.Substring(1, line.Length - 2).Trim().Equals(section, StringComparison.OrdinalIgnoreCase);
+                    if (inSection)
+                    {
+                        sectionFound = true;
+                        sectionInsertIndex = i + 1;
+                    }
+                    continue;
+                }
+                if (!inSection) continue;
+                if (line.Length > 0) sectionInsertIndex = i + 1;
+                if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                if (!line.Substring(0, eq).Trim().Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+                lines[i] = key + "=" + value;
+                found = true;
+                break;
+            }
+            if (!found)
+            {
+                if (sectionFound && sectionInsertIndex >= 0 && sectionInsertIndex <= lines.Count)
+                {
+                    lines.Insert(sectionInsertIndex, key + "=" + value);
+                }
+                else
+                {
+                    if (lines.Count > 0 && lines[lines.Count - 1].Trim().Length > 0) lines.Add("");
+                    lines.Add("[" + section + "]");
+                    lines.Add(key + "=" + value);
+                }
             }
         }
 

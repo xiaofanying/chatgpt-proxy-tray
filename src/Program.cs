@@ -349,12 +349,12 @@ namespace ChatGptProxyTray
                 Emit("参数错误: " + args[1] + "（可选 on/off）");
                 return 2;
             }
-            cfg.AutoLaunchOnClash = enable;
             if (!cfg.SetValue("clash", "auto_launch", enable ? "true" : "false"))
             {
-                Emit("写入配置文件失败: " + cfg.ConfigPath);
+                Emit("写入配置文件失败: " + ConfigErrorText(cfg));
                 return 1;
             }
+            cfg.AutoLaunchOnClash = enable;
             Emit("自动启动已" + (enable ? "开启" : "关闭") + "（config.ini [clash] auto_launch）");
             return 0;
         }
@@ -396,12 +396,12 @@ namespace ChatGptProxyTray
                 Emit("参数错误: " + args[1] + "（可选 on/off）");
                 return 2;
             }
-            cfg.GuardEnabled = enable;
             if (!cfg.SetValue("guard", "enabled", enable ? "true" : "false"))
             {
-                Emit("写入配置文件失败: " + cfg.ConfigPath);
+                Emit("写入配置文件失败: " + ConfigErrorText(cfg));
                 return 1;
             }
+            cfg.GuardEnabled = enable;
             Emit("守护模式已" + (enable ? "开启" : "关闭") + "（config.ini [guard] enabled）" + Environment.NewLine);
             return 0;
         }
@@ -420,17 +420,20 @@ namespace ChatGptProxyTray
                 Emit("参数错误: " + args[1] + "（可选 on/off）");
                 return 2;
             }
-            cfg.GuardAutoTakeover = enable;
-            if (!cfg.SetValue("guard", "auto_takeover", enable ? "true" : "false"))
+            ConfigChange[] changes = enable && !cfg.GuardEnabled
+                ? new ConfigChange[]
+                {
+                    new ConfigChange("guard", "auto_takeover", "true"),
+                    new ConfigChange("guard", "enabled", "true")
+                }
+                : new ConfigChange[] { new ConfigChange("guard", "auto_takeover", enable ? "true" : "false") };
+            if (!cfg.SetValues(changes))
             {
-                Emit("写入配置文件失败: " + cfg.ConfigPath);
+                Emit("写入配置文件失败: " + ConfigErrorText(cfg));
                 return 1;
             }
-            if (enable && !cfg.GuardEnabled)
-            {
-                cfg.GuardEnabled = true;
-                cfg.SetValue("guard", "enabled", "true");
-            }
+            cfg.GuardAutoTakeover = enable;
+            if (enable) cfg.GuardEnabled = true;
             Emit("自动接管已" + (enable ? "开启" : "关闭") + "（config.ini [guard] auto_takeover）" +
                  (enable ? "，守护模式同时开启" : "") + Environment.NewLine);
             return 0;
@@ -589,6 +592,11 @@ namespace ChatGptProxyTray
                 builder.AppendLine("Skydive: 运行中（" + report.SkydiveProcesses.Count +
                                    " 个进程） — 其 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
             }
+            if (report.UnclassifiedProcesses.Count > 0)
+            {
+                builder.AppendLine("未归类子进程: " + report.UnclassifiedProcesses.Count +
+                                   " 个（确认其是否走代理；详见 --diag）");
+            }
             builder.AppendLine("疑似直连: " + (report.HasLeak ? JoinRemotes(report) : "无"));
             if (cfg != null)
             {
@@ -618,6 +626,17 @@ namespace ChatGptProxyTray
         private static string JoinRemotes(StatusReport report)
         {
             return string.Join(", ", report.DirectRemotes.ToArray());
+        }
+
+        private static string ConfigErrorText(AppConfig cfg)
+        {
+            if (cfg == null || string.IsNullOrEmpty(cfg.LastError)) return "无法写入配置文件";
+            const string writePrefix = "写入配置文件失败: ";
+            if (cfg.LastError.StartsWith(writePrefix, StringComparison.Ordinal))
+            {
+                return cfg.LastError.Substring(writePrefix.Length);
+            }
+            return cfg.LastError;
         }
 
         private static string UsageText()
