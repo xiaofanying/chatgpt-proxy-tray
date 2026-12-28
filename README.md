@@ -26,7 +26,9 @@
 
 ## 下载即用（Release）
 
-不想自己编译的话，直接到 [Releases](https://github.com/xiaofanying/chatgpt-proxy-tray/releases/latest) 下载 `ChatGptProxyTray-v1.2.0-win-x64.zip`，解压后运行里面的 `ChatGptProxyTray.exe` 即可（绿色便携，不需要安装，也不写系统目录）。
+不想自己编译的话，直接到 [Releases](https://github.com/xiaofanying/chatgpt-proxy-tray/releases/latest) 下载 `ChatGptProxyTray-v1.3.0-win-x64.zip`，解压后运行里面的 `ChatGptProxyTray.exe` 即可（绿色便携，不需要安装，也不写系统目录）。
+
+`v1.3.0` 主要更新：适配 `OpenAI.Codex 26.1218.6710.0`，按进程树识别 ChatGPT / codex / Node 辅助进程并收紧关闭范围；启动前统一要求端口监听且 CONNECT 出网验证通过；Skydive 单独提示且不参与关闭；新增 72 项单元测试与 58 项冒烟回归。详见 [v1.3.0 更新说明](docs/releases/v1.3.0.md)。
 
 > exe 未做代码签名，首次运行可能被 SmartScreen 提示「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」；如果还是被拦，先在 PowerShell 里执行 `Unblock-File .\ChatGptProxyTray.exe` 再运行。
 
@@ -52,6 +54,9 @@ powershell -ExecutionPolicy Bypass -File .\test.ps1
 
 # 只跑纯单元测试（不启动 ChatGPT、不修改配置/注册表）
 powershell -ExecutionPolicy Bypass -File .\test-unit.ps1
+
+# 4. 生成发布包（编译、打包并校验 dist\release\ChatGptProxyTray-v1.3.0-win-x64.zip）
+powershell -ExecutionPolicy Bypass -File .\package.ps1
 ```
 
 启动后托盘出现图标，右键菜单：
@@ -271,10 +276,12 @@ verify_seconds=8
 ```text
 Codex_Proxy/
 ├─ build.ps1                    # csc 编译脚本
+├─ package.ps1                  # 发布打包（版本/清单校验、zip、SHA256、发布说明）
 ├─ test.ps1                     # 完整测试（编译/单元/自检/状态/诊断/配置/自启/托盘/启动关闭/进程夹具）
 ├─ test-unit.ps1                # 纯单元测试（不启动 ChatGPT，不改配置/注册表）
 ├─ config.ini                   # 默认配置
 ├─ LICENSE                      # MIT 许可证
+├─ docs/releases/               # 各版本更新说明
 ├─ docs/screenshots/            # README 截图（panel.png / menu.png）
 ├─ .github/ISSUE_TEMPLATE/      # issue 模板（bug / feature）
 ├─ tools/CaptureMain.cs         # 开发用：重新生成 README 截图
