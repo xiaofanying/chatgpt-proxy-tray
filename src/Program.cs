@@ -127,7 +127,7 @@ namespace ChatGptProxyTray
             ProxyProbeResult probe = ClashProbe.Detect(cfg);
             StatusReport report = StatusEvaluator.Evaluate(cfg, probe);
             Emit(BuildReportText(report, cfg));
-            bool ok = probe.PortOpen && (probe.TunnelOk || !cfg.VerifyConnect);
+            bool ok = probe.Usable;
             return ok ? 0 : 1;
         }
 
@@ -155,7 +155,7 @@ namespace ChatGptProxyTray
             ProxyProbeResult probe = ClashProbe.Detect(cfg);
             builder.AppendLine("代理: " + cfg.BuildProxyUrl(probe.Port) + "  open=" + probe.PortOpen + "  tunnel=" + probe.TunnelOk);
             if (probe.Detail.Length > 0) builder.AppendLine("  " + probe.Detail);
-            if (!probe.PortOpen) ok = false;
+            if (!probe.Usable) ok = false;
 
             List<ProcEntry> processes = AppProcess.Query();
             builder.AppendLine("ChatGPT 相关进程: " + processes.Count);
@@ -189,9 +189,16 @@ namespace ChatGptProxyTray
             ProxyProbeResult probe = ClashProbe.Detect(cfg);
             builder.AppendLine("代理: " + probe.ProxyUrl + "  open=" + probe.PortOpen + "  tunnel=" + probe.TunnelOk);
             if (probe.Detail.Length > 0) builder.AppendLine("  " + probe.Detail);
-            if (!probe.PortOpen)
+            if (!probe.Usable)
             {
-                builder.AppendLine("结果: 代理不可用，取消启动");
+                if (probe.PortOpen)
+                {
+                    builder.AppendLine("结果: 代理端口已监听但 CONNECT 验证失败，取消启动");
+                }
+                else
+                {
+                    builder.AppendLine("结果: 代理不可用，取消启动");
+                }
                 Emit(builder.ToString());
                 return 1;
             }
@@ -476,6 +483,11 @@ namespace ChatGptProxyTray
             builder.AppendLine("代理: " + (report.Proxy.ProxyUrl.Length > 0 ? report.Proxy.ProxyUrl : cfg.BuildProxyUrl(cfg.ProxyPort)) + "  port_open=" + report.Proxy.PortOpen);
             builder.AppendLine("ChatGPT: " + report.AppStateText);
             if (report.MainCommandLine.Length > 0) builder.AppendLine("根进程命令行: " + Shorten(report.MainCommandLine, 220));
+            if (report.SkydiveRunning)
+            {
+                builder.AppendLine("Skydive: 运行中（" + report.SkydiveProcesses.Count +
+                                   " 个进程） — 其 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
+            }
 
             // 1) 进程级 TCP 连接：确认 ChatGPT 自己的 socket 到底连到了哪里
             List<TcpRow> rows = report.AppConnections;
@@ -504,7 +516,7 @@ namespace ChatGptProxyTray
             string error;
             List<ClashConnection> connections = ClashApi.GetConnections(cfg, out error);
             Dictionary<int, string> localPortMap = StatusEvaluator.BuildLocalPortProcessMap(report.Processes, TcpTable.GetConnections());
-            builder.AppendLine("Clash /connections 命中（仅 ChatGPT / codex）:");
+            builder.AppendLine("Clash /connections 命中（仅 ChatGPT 相关进程，含辅助进程）:");
             int hits = 0;
             for (int i = 0; i < connections.Count; i++)
             {
@@ -572,6 +584,11 @@ namespace ChatGptProxyTray
             if (report.MainCommandLine.Length > 0) builder.AppendLine("  根进程命令行: " + report.MainCommandLine);
             builder.AppendLine("连接: 经代理=" + report.ProxiedConnections + "  本地回环=" + report.LoopbackConnections + "  外部=" + report.ExternalConnections);
             builder.AppendLine("codex: 存在=" + report.CodexPresent + "  走代理=" + report.CodexViaProxy);
+            if (report.SkydiveRunning)
+            {
+                builder.AppendLine("Skydive: 运行中（" + report.SkydiveProcesses.Count +
+                                   " 个进程） — 其 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
+            }
             builder.AppendLine("疑似直连: " + (report.HasLeak ? JoinRemotes(report) : "无"));
             if (cfg != null)
             {

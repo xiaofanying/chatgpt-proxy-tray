@@ -16,6 +16,12 @@ namespace ChatGptProxyTray
         public bool TunnelOk;
         public string Detail = "";
         public string ProxyUrl = "";
+
+        // 端口监听且 CONNECT 验证通过才算可用；关闭 verify_connect 时 Detect 会将 TunnelOk 置为 true。
+        public bool Usable
+        {
+            get { return PortOpen && TunnelOk; }
+        }
     }
 
     internal static class ClashProbe

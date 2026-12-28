@@ -1,4 +1,4 @@
-﻿# ChatGPT 代理助手 —— 冒烟测试
+﻿# ChatGPT 代理助手 —— 单元测试 + 冒烟测试
 # 用法（在仓库根目录）：
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File test.ps1
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File test.ps1 -SkipLaunch     # 不启动/关闭 ChatGPT
@@ -57,10 +57,16 @@ function Get-IniValue {
 }
 
 Write-Host ''
-Write-Host '== 1/8 编译 ==' -ForegroundColor Cyan
+Write-Host '== 1/10 编译 ==' -ForegroundColor Cyan
 & (Join-Path $root 'build.ps1') | Out-Host
 Assert-True '生成 dist\ChatGptProxyTray.exe' (Test-Path $exe)
 Assert-True 'dist\config.ini 含 [guard] 段' ((Get-Content $distConfig -Encoding UTF8 -Raw) -match '\[guard\]')
+
+Write-Host ''
+Write-Host '== 2/10 单元测试 ==' -ForegroundColor Cyan
+& (Join-Path $root 'test-unit.ps1')
+$unitExit = $LASTEXITCODE
+Assert-True 'test-unit.ps1 全部通过' ($unitExit -eq 0) ('exit=' + $unitExit)
 
 $r = Invoke-Cli @('-h')
 Assert-True '-h 帮助 exit=0' ($r.ExitCode -eq 0 -and $r.Text -match '用法:') ('exit=' + $r.ExitCode)
@@ -72,14 +78,14 @@ $r = Invoke-Cli @('--clash-auto', 'invalid')
 Assert-True '--clash-auto 非法参数返回 2' ($r.ExitCode -eq 2) ('exit=' + $r.ExitCode)
 
 Write-Host ''
-Write-Host '== 2/8 自检 ==' -ForegroundColor Cyan
+Write-Host '== 3/10 自检 ==' -ForegroundColor Cyan
 $r = Invoke-Cli @('--selftest')
 Assert-True '--selftest exit=0' ($r.ExitCode -eq 0) ('exit=' + $r.ExitCode)
 Assert-True '自检结果通过' ($r.Text -match '结果: 通过')
 Assert-True '报告含守护/开机自启信息' (($r.Text -match '守护模式') -and ($r.Text -match '开机自启'))
 
 Write-Host ''
-Write-Host '== 3/8 状态与诊断报告 ==' -ForegroundColor Cyan
+Write-Host '== 4/10 状态与诊断报告 ==' -ForegroundColor Cyan
 $r = Invoke-Cli @('--status')
 Assert-True '--status exit=0' ($r.ExitCode -eq 0) ('exit=' + $r.ExitCode)
 Assert-True '状态报告含 ChatGPT 行' ($r.Text -match 'ChatGPT:')
@@ -99,7 +105,7 @@ if ($diagFile -and (Test-Path $diagFile)) {
 }
 
 Write-Host ''
-Write-Host '== 4/8 守护模式配置 ==' -ForegroundColor Cyan
+Write-Host '== 5/10 守护模式配置 ==' -ForegroundColor Cyan
 $r = Invoke-Cli @('--guard', 'on')
 Assert-True '--guard on exit=0' ($r.ExitCode -eq 0)
 Assert-True 'guard.enabled=true 已写入' ((Get-IniValue $distConfig 'guard' 'enabled') -eq 'true')
@@ -119,7 +125,7 @@ $guardSectionCount = ([regex]::Matches((Get-Content $distConfig -Encoding UTF8 -
 Assert-True 'config.ini 未出现重复 [guard] 节' ($guardSectionCount -eq 1) ('count=' + $guardSectionCount)
 
 Write-Host ''
-Write-Host '== 5/8 开机自启（HKCU Run） ==' -ForegroundColor Cyan
+Write-Host '== 6/10 开机自启（HKCU Run） ==' -ForegroundColor Cyan
 if ($SkipAutostart) {
     Write-Host '  [SKIP] 已指定 -SkipAutostart' -ForegroundColor DarkYellow
 }
@@ -145,7 +151,7 @@ else {
 }
 
 Write-Host ''
-Write-Host '== 6/8 托盘与单实例 ==' -ForegroundColor Cyan
+Write-Host '== 7/10 托盘与单实例 ==' -ForegroundColor Cyan
 Get-Process ChatGptProxyTray -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 $tray = Start-Process -FilePath $exe -PassThru
@@ -162,7 +168,7 @@ Assert-True '托盘运行时 --panel 唤醒已有面板并返回 0' ($wake.ExitC
 Get-Process ChatGptProxyTray -ErrorAction SilentlyContinue | Stop-Process -Force
 
 Write-Host ''
-Write-Host '== 7/8 启动 / 代理生效 / 关闭 ==' -ForegroundColor Cyan
+Write-Host '== 8/10 启动 / 代理生效 / 关闭 ==' -ForegroundColor Cyan
 if ($SkipLaunch) {
     Write-Host '  [SKIP] 已指定 -SkipLaunch' -ForegroundColor DarkYellow
 }
@@ -189,7 +195,78 @@ else {
 }
 
 Write-Host ''
-Write-Host '== 8/8 状态面板与配置热重载 ==' -ForegroundColor Cyan
+Write-Host '== 9/10 独立进程与 Skydive 归属实测 ==' -ForegroundColor Cyan
+if ($SkipLaunch) {
+    Write-Host '  [SKIP] 已指定 -SkipLaunch，跳过需要 ChatGPT 处于关闭状态的夹具测试' -ForegroundColor DarkYellow
+}
+else {
+    $fixtureDir = Join-Path $env:TEMP ('ChatGptProxyTray-test-' + $PID)
+    $ping = Join-Path $env:WINDIR 'System32\ping.exe'
+    $fixtureProcs = @()
+    try {
+        New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
+        foreach ($fixtureName in @('codex.exe', 'node.exe', 'skydive.exe')) {
+            Copy-Item -Path $ping -Destination (Join-Path $fixtureDir $fixtureName) -Force
+        }
+
+        $fakeCodex = Start-Process -FilePath (Join-Path $fixtureDir 'codex.exe') -ArgumentList @('-n', '120', '127.0.0.1') -WindowStyle Hidden -PassThru
+        $fakeNode = Start-Process -FilePath (Join-Path $fixtureDir 'node.exe') -ArgumentList @('-n', '120', '127.0.0.1') -WindowStyle Hidden -PassThru
+        $fixtureProcs += $fakeCodex
+        $fixtureProcs += $fakeNode
+        Start-Sleep -Seconds 1
+        Assert-True '测试夹具 codex.exe / node.exe 存活' ((-not $fakeCodex.HasExited) -and (-not $fakeNode.HasExited))
+
+        $r = Invoke-Cli @('--status')
+        Assert-True '独立 codex/node 不计入 ChatGPT 状态' ($r.Text -match 'ChatGPT: NotRunning（0 个相关进程）') $r.Text
+        $r = Invoke-Cli @('--diag')
+        $diagFile = $null
+        if ($r.Text -match '诊断报告已生成: (.+\.txt)') { $diagFile = $Matches[1].Trim() }
+        Assert-True '独立进程诊断报告已生成' (($null -ne $diagFile) -and (Test-Path $diagFile)) $diagFile
+        if ($diagFile -and (Test-Path $diagFile)) {
+            $diagText = Get-Content $diagFile -Encoding UTF8 -Raw
+            $showsFakeCodex = $diagText -match ('(?m)^- pid=' + $fakeCodex.Id + ' ')
+            $showsFakeNode = $diagText -match ('(?m)^- pid=' + $fakeNode.Id + ' ')
+            Assert-True '诊断进程表不含独立 codex/node 夹具' ((-not $showsFakeCodex) -and (-not $showsFakeNode))
+        }
+
+        $fakeSky = Start-Process -FilePath (Join-Path $fixtureDir 'skydive.exe') -ArgumentList @('-n', '120', '127.0.0.1') -WindowStyle Hidden -PassThru
+        $fixtureProcs += $fakeSky
+        Start-Sleep -Seconds 1
+        Assert-True '测试夹具 skydive.exe 存活' (-not $fakeSky.HasExited)
+
+        $r = Invoke-Cli @('--status')
+        Assert-True 'Skydive 运行被单独报告' ($r.Text -match 'Skydive: 运行中（\d+ 个进程）') $r.Text
+        Assert-True 'Skydive 不改变 ChatGPT NotRunning 状态' ($r.Text -match 'ChatGPT: NotRunning（0 个相关进程）') $r.Text
+        $r = Invoke-Cli @('--diag')
+        $diagFile = $null
+        if ($r.Text -match '诊断报告已生成: (.+\.txt)') { $diagFile = $Matches[1].Trim() }
+        if ($diagFile -and (Test-Path $diagFile)) {
+            $diagText = Get-Content $diagFile -Encoding UTF8 -Raw
+            Assert-True '诊断报告含 Skydive 段和夹具 PID' (($diagText -match '== Skydive（\d+ 个进程） ==') -and ($diagText -match ('- pid=' + $fakeSky.Id + ' '))) $diagFile
+            Assert-True '诊断报告提示 Skydive 流量可能绕过代理' ($diagText -match 'WebRTC/STUN/TURN') $diagFile
+        }
+
+        $r = Invoke-Cli @('--close')
+        Assert-True '--close 不关闭 Skydive 夹具' ($r.ExitCode -eq 0 -and (-not $fakeSky.HasExited)) $r.Text
+        Assert-True '--close 无 ChatGPT 时安全返回且不涉及 Skydive' ($r.Text -match 'ChatGPT 未运行|剩余相关进程 0 个') $r.Text
+        $r = Invoke-Cli @('--status')
+        Assert-True '夹具测试后 ChatGPT 仍为 NotRunning' ($r.Text -match 'ChatGPT: NotRunning（0 个相关进程）') $r.Text
+    }
+    finally {
+        foreach ($fixtureProc in $fixtureProcs) {
+            try {
+                if (-not $fixtureProc.HasExited) { Stop-Process -Id $fixtureProc.Id -Force -ErrorAction SilentlyContinue }
+            }
+            catch {
+            }
+        }
+        Start-Sleep -Milliseconds 300
+        if (Test-Path $fixtureDir) { Remove-Item -Path $fixtureDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Write-Host ''
+Write-Host '== 10/10 状态面板与配置热重载 ==' -ForegroundColor Cyan
 Get-Process ChatGptProxyTray -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 800
 

@@ -18,9 +18,15 @@ namespace ChatGptProxyTray
         public List<string> DirectRemotes = new List<string>();
         public List<IPAddress> ProxyAddresses = new List<IPAddress>();
         public List<TcpRow> AppConnections = new List<TcpRow>();
+        public List<ProcEntry> SkydiveProcesses = new List<ProcEntry>();
         public bool CodexPresent;
         public bool CodexViaProxy;
         public DateTime UpdatedAt = DateTime.Now;
+
+        public bool SkydiveRunning
+        {
+            get { return SkydiveProcesses != null && SkydiveProcesses.Count > 0; }
+        }
 
         public bool HasLeak
         {
@@ -52,13 +58,20 @@ namespace ChatGptProxyTray
 
         public static StatusReport Evaluate(AppConfig cfg, ProxyProbeResult probe)
         {
+            return EvaluateSynthetic(cfg, probe, AppProcess.Query(), AppProcess.QuerySkydive(), TcpTable.GetConnections());
+        }
+
+        // 拆出合成数据入口，供单元测试覆盖归属、连接与 Skydive 状态，不依赖真实进程和网络。
+        public static StatusReport EvaluateSynthetic(AppConfig cfg, ProxyProbeResult probe, List<ProcEntry> processes, List<ProcEntry> skydiveProcesses, List<TcpRow> rows)
+        {
             StatusReport report = new StatusReport();
-            report.Proxy = probe;
-            report.Processes = AppProcess.Query();
+            report.Proxy = probe ?? new ProxyProbeResult();
+            report.Processes = processes ?? new List<ProcEntry>();
+            report.SkydiveProcesses = skydiveProcesses ?? new List<ProcEntry>();
 
             string detected;
             ProcEntry main;
-            report.App = AppProcess.Evaluate(report.Processes, probe.ProxyUrl, out detected, out main);
+            report.App = AppProcess.Evaluate(report.Processes, report.Proxy.ProxyUrl, out detected, out main);
             report.DetectedProxyUrl = detected;
             if (main != null) report.MainCommandLine = main.CommandLine == null ? "" : main.CommandLine;
 
@@ -67,24 +80,34 @@ namespace ChatGptProxyTray
             {
                 ProcEntry entry = report.Processes[i];
                 if (!names.ContainsKey(entry.Pid)) names.Add(entry.Pid, entry.Name);
-                if (AppProcess.IsCodexProcessName(entry.Name)) report.CodexPresent = true;
+                if (entry.Kind == ProcessKind.Codex) report.CodexPresent = true;
             }
 
             report.ProxyAddresses = ResolveProxyAddresses(cfg.ProxyHost);
             if (names.Count > 0)
             {
-                List<TcpRow> rows = TcpTable.GetConnections();
-                for (int i = 0; i < rows.Count; i++)
+                List<TcpRow> connectionRows = rows ?? new List<TcpRow>();
+                for (int i = 0; i < connectionRows.Count; i++)
                 {
-                    TcpRow row = rows[i];
+                    TcpRow row = connectionRows[i];
                     if (row.State != TcpStateEstablished) continue;
                     if (!names.ContainsKey(row.Pid)) continue;
 
                     report.AppConnections.Add(row);
-                    if (probe.PortOpen && MatchesProxyEndpoint(row, probe.Port, report.ProxyAddresses))
+                    if (report.Proxy.PortOpen && MatchesProxyEndpoint(row, report.Proxy.Port, report.ProxyAddresses))
                     {
                         report.ProxiedConnections++;
-                        if (AppProcess.IsCodexProcessName(names[row.Pid])) report.CodexViaProxy = true;
+                        if (names[row.Pid] != null)
+                        {
+                            for (int j = 0; j < report.Processes.Count; j++)
+                            {
+                                if (report.Processes[j].Pid == row.Pid)
+                                {
+                                    if (report.Processes[j].Kind == ProcessKind.Codex) report.CodexViaProxy = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                     else if (row.IsLoopbackRemote())
                     {
@@ -175,12 +198,14 @@ namespace ChatGptProxyTray
         public static string ResolveConnectionProcess(ClashConnection connection, Dictionary<int, string> localPortMap)
         {
             if (connection == null) return null;
-            if (AppProcess.IsTargetProcessName(connection.Process)) return connection.Process;
-            if (string.IsNullOrEmpty(connection.Process) && localPortMap != null && connection.SourcePort > 0)
+            if (localPortMap != null && connection.SourcePort > 0)
             {
                 string matched;
                 if (localPortMap.TryGetValue(connection.SourcePort, out matched)) return matched;
             }
+            // 仅保留无歧义的 ChatGPT* 名称回退；codex.exe/node.exe 等可能与独立 CLI、
+            // VS Code 扩展或其他 Electron 应用同名，必须依赖本机端口映射确认归属。
+            if (AppProcess.IsChatGptProcessName(connection.Process)) return connection.Process;
             return null;
         }
 

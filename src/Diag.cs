@@ -56,6 +56,11 @@ namespace ChatGptProxyTray
                 if (report.MainCommandLine.Length > 0) builder.AppendLine("  根进程命令行: " + Truncate(report.MainCommandLine, 600));
                 builder.AppendLine("连接: 经代理=" + report.ProxiedConnections + "  本地回环=" + report.LoopbackConnections + "  外部=" + report.ExternalConnections);
                 builder.AppendLine("codex: 存在=" + report.CodexPresent + "  走代理=" + report.CodexViaProxy);
+                if (report.SkydiveRunning)
+                {
+                    builder.AppendLine("Skydive: 运行中（" + report.SkydiveProcesses.Count +
+                                       " 个进程） — 其 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
+                }
                 builder.AppendLine("疑似直连: " + (report.HasLeak ? string.Join(", ", report.DirectRemotes.ToArray()) : "无"));
                 builder.AppendLine();
 
@@ -66,6 +71,18 @@ namespace ChatGptProxyTray
                 builder.AppendLine("== 相关进程的 ESTABLISHED 连接（最多 40 条） ==");
                 AppendConnections(builder, report);
                 builder.AppendLine();
+
+                if (report.SkydiveRunning)
+                {
+                    builder.AppendLine("== Skydive（" + report.SkydiveProcesses.Count + " 个进程） ==");
+                    for (int i = 0; i < report.SkydiveProcesses.Count; i++)
+                    {
+                        ProcEntry sky = report.SkydiveProcesses[i];
+                        builder.AppendLine("- pid=" + sky.Pid + " " + sky.Name);
+                    }
+                    builder.AppendLine("提示: Skydive 的 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理；本工具不关闭 Skydive。");
+                    builder.AppendLine();
+                }
 
                 if (cfg.ClashEnabled)
                 {
@@ -110,7 +127,7 @@ namespace ChatGptProxyTray
             List<TcpRow> rows = report.AppConnections;
             if (processes.Count == 0)
             {
-                builder.AppendLine("（没有 ChatGPT / codex 进程）");
+                builder.AppendLine("（没有 ChatGPT 相关进程）");
                 return;
             }
             for (int i = 0; i < processes.Count; i++)
@@ -133,7 +150,7 @@ namespace ChatGptProxyTray
                         external++;
                     }
                 }
-                builder.AppendLine("- pid=" + entry.Pid + " ppid=" + entry.ParentPid + " " + entry.Name +
+                builder.AppendLine("- pid=" + entry.Pid + " ppid=" + entry.ParentPid + " kind=" + entry.Kind + " " + entry.Name +
                                    "  established=" + established + " 经代理=" + proxied + " 外部=" + external);
                 if (entry.CommandLine != null && entry.CommandLine.Length > 0)
                 {

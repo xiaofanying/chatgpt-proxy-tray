@@ -60,6 +60,8 @@ namespace ChatGptProxyTray
         private bool _actionBusy;
         private bool _directNotified;
         private bool _guardAutoRunning;
+        private bool _skydiveNotified;
+        private DateTime _lastBalloonAt = DateTime.MinValue;
         private bool _lastBalloonIsGuard;
         private bool _disposed;
         private DateTime _lastGuardAutoAt = DateTime.MinValue;
@@ -230,7 +232,7 @@ namespace ChatGptProxyTray
                 StatusReport report = null;
                 try
                 {
-                    int ttlSeconds = probe != null && probe.PortOpen ? 60 : 10;
+                    int ttlSeconds = probe != null && probe.Usable ? 60 : 10;
                     if (forceProbe || probe == null || (DateTime.UtcNow - probeAt).TotalSeconds >= ttlSeconds)
                     {
                         probe = ClashProbe.Detect(cfg);
@@ -314,6 +316,23 @@ namespace ChatGptProxyTray
                         break;
                 }
             }
+            if (report.SkydiveRunning)
+            {
+                if (color.ToArgb() == ColorGreen.ToArgb())
+                {
+                    color = ColorYellow;
+                    tooltip = "ChatGPT 已走代理 · Skydive 运行中（WebRTC 可能直连）";
+                }
+                else if (color.ToArgb() == ColorGray.ToArgb())
+                {
+                    color = ColorYellow;
+                    tooltip = "ChatGPT 未运行 · Skydive 运行中（WebRTC 可能直连）";
+                }
+                else
+                {
+                    tooltip += " · Skydive 运行中（WebRTC 可能直连）";
+                }
+            }
             SetIcon(color, tooltip);
 
             string proxyUrl = report.Proxy.ProxyUrl.Length > 0 ? report.Proxy.ProxyUrl : _cfg.BuildProxyUrl(report.Proxy.Port);
@@ -341,6 +360,7 @@ namespace ChatGptProxyTray
             UpdateClashMenu();
             UpdateGuardMenu();
             ConsiderGuard(report);
+            ConsiderSkydive(report);
         }
 
         private void BuildClashMenu()
@@ -491,7 +511,7 @@ namespace ChatGptProxyTray
             _clashModeItem.Enabled = available;
             _clashNodeItem.Enabled = available && state.Groups.Count > 0;
             _clashTunItem.Enabled = available;
-            _clashAutoItem.Enabled = available || (_report != null && _report.Proxy.PortOpen);
+            _clashAutoItem.Enabled = available || (_report != null && _report.Proxy.Usable);
 
             _modeRuleItem.Checked = available && string.Equals(state.Mode, "rule", StringComparison.OrdinalIgnoreCase);
             _modeGlobalItem.Checked = available && string.Equals(state.Mode, "global", StringComparison.OrdinalIgnoreCase);
@@ -671,7 +691,7 @@ namespace ChatGptProxyTray
                 _autoLaunchArmed = true;
                 return;
             }
-            if (report == null || !report.Proxy.PortOpen)
+            if (report == null || !report.Proxy.Usable)
             {
                 _autoLaunchArmed = true;
                 return;
@@ -814,6 +834,8 @@ namespace ChatGptProxyTray
                 _clashAt = DateTime.MinValue;
                 _autoLaunchArmed = true;
                 _directNotified = false;
+                _skydiveNotified = false;
+                _lastBalloonAt = DateTime.MinValue;
                 InitializeOptions();
                 RefreshClashStateAsync(true, null);
                 RefreshStatusAsync(true, null);
@@ -842,8 +864,8 @@ namespace ChatGptProxyTray
                 _directNotified = false;
                 return;
             }
-            // Clash 代理尚未监听时不锁死 _directNotified，等 Clash 启动就绪后再提示/接管
-            if (!report.Proxy.PortOpen) return;
+            // Clash 代理不可用或 CONNECT 验证失败时不锁死 _directNotified，等代理真正可用后再提示/接管
+            if (!report.Proxy.Usable) return;
             if (!_cfg.GuardEnabled || _directNotified || _guardAutoRunning || _actionBusy) return;
             if (DateTime.UtcNow.Subtract(_lastGuardAutoAt).TotalSeconds < 30) return;
 
@@ -862,6 +884,28 @@ namespace ChatGptProxyTray
             ShowBalloon("ChatGPT 未走代理",
                 "检测到 ChatGPT 正在直连（可能从开始菜单启动）。点击此气泡即可重启为代理。",
                 ToolTipIcon.Warning, true);
+        }
+
+        // Skydive 使用 WebRTC/STUN/TURN，HTTP 代理不能保证其流量经过 Clash 的系统代理。
+        // 只在运行期间提示一次；最近 8 秒内显示过其他气泡或正在自动接管时先让位，
+        // 避免覆盖「已启动/正在验证」和可点击的守护提示。
+        private void ConsiderSkydive(StatusReport report)
+        {
+            if (report == null || !report.SkydiveRunning)
+            {
+                _skydiveNotified = false;
+                return;
+            }
+            if (_skydiveNotified) return;
+            if ((DateTime.UtcNow - _lastBalloonAt).TotalSeconds < 8) return;
+            if (_actionBusy || _guardAutoRunning) return;
+
+            _skydiveNotified = true;
+            Log.Info("检测到 Skydive 运行，提示 WebRTC/STUN/TURN 流量不保证经过 HTTP 代理");
+            ShowBalloon("Skydive 流量提示",
+                "检测到 Skydive 正在运行（" + report.SkydiveProcesses.Count +
+                " 个进程）。它的 WebRTC/STUN/TURN 流量可能绕过 HTTP 代理直连；如需完全接管请启用 Clash TUN。",
+                ToolTipIcon.Warning);
         }
 
         private void OnBalloonClicked(object sender, EventArgs e)
@@ -1027,10 +1071,19 @@ namespace ChatGptProxyTray
                 try
                 {
                     probe = ClashProbe.Detect(cfg);
-                    if (!probe.PortOpen)
+                    if (!probe.Usable)
                     {
-                        errorTitle = "Clash 代理不可用";
-                        errorMessage = "请先启动 Clash，当前 " + cfg.BuildProxyUrl(cfg.ProxyPort) + " 未监听。";
+                        if (probe.PortOpen)
+                        {
+                            errorTitle = "代理端口验证失败";
+                            errorMessage = "端口 " + probe.Port + " 已监听，但 CONNECT 验证失败：" + probe.Detail +
+                                           "。请检查 Clash 节点或稍后重试。";
+                        }
+                        else
+                        {
+                            errorTitle = "Clash 代理不可用";
+                            errorMessage = "请先启动 Clash，当前 " + cfg.BuildProxyUrl(cfg.ProxyPort) + " 未监听。";
+                        }
                     }
                     else
                     {
@@ -1261,6 +1314,7 @@ namespace ChatGptProxyTray
         private void ShowBalloon(string title, string text, ToolTipIcon icon, bool isGuard)
         {
             _lastBalloonIsGuard = isGuard;
+            _lastBalloonAt = DateTime.UtcNow;
             try
             {
                 _icon.BalloonTipTitle = title;

@@ -4,17 +4,30 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
 namespace ChatGptProxyTray
 {
+    internal enum ProcessKind
+    {
+        Unknown,
+        ChatGpt,
+        Codex,
+        Helper,
+        BrowserBridge,
+        Skydive
+    }
+
     internal sealed class ProcEntry
     {
         public int Pid;
         public int ParentPid;
         public string Name = "";
         public string CommandLine = "";
+        public DateTime StartTime;
+        public ProcessKind Kind;
     }
 
     internal enum AppState
@@ -32,32 +45,43 @@ namespace ChatGptProxyTray
             public int ParentPid;
             public string Name = "";
             public string CommandLine = "";
+            public DateTime StartTime;
+            public ProcessKind Kind;
+        }
+
+        private sealed class LiveProcInfo
+        {
+            public string Name = "";
+            public DateTime StartTime;
         }
 
         private static readonly object CacheSync = new object();
         private static readonly Dictionary<int, ProcCacheItem> ProcCache = new Dictionary<int, ProcCacheItem>();
         private static readonly int SelfPid = Process.GetCurrentProcess().Id;
         private static readonly int SelfSessionId = Process.GetCurrentProcess().SessionId;
+        private static readonly HashSet<string> HelperProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "node", "node_repl", "rg", "extension-host", "dictation-ducking",
+            "winpty-agent", "chrome_proxy", "chrome_pwa_launcher"
+        };
 
-        // 统一匹配当前用户会话中的 ChatGPT 桌面版与 codex 相关进程：
-        // ChatGPT.exe / chatgpt-desktop.exe / Codex.exe / codex.exe /
-        // codex-command-runner.exe / codex-core-command-runner.exe /
-        // codex-chrome-native-host.exe 等；
-        // 排除本工具自身（ChatGptProxyTray.exe）以及 Session 0 常驻的
-        // Windows 系统沙箱服务（codex-windows-sandbox-service.exe 等，普通用户无权读命令行/关闭）。
+        // 候选名称：ChatGPT 桌面版、codex 相关进程，以及 ChatGPT 运行时可能拉起的辅助进程。
+        // 是否真正属于 ChatGPT 由 SelectOwnedProcesses 结合进程树判断；排除本工具自身与
+        // Session 0 常驻的 Windows 系统沙箱服务（codex-windows-sandbox-service.exe 等）。
         public static bool IsTargetProcessName(string name)
         {
-            if (string.IsNullOrEmpty(name)) return false;
+            return GetCandidateKind(name).HasValue;
+        }
+
+        public static bool IsChatGptProcessName(string name)
+        {
             string lower = NormalizeName(name);
             if (lower.Length == 0) return false;
             if (lower.StartsWith("chatgptproxytray", StringComparison.Ordinal)) return false;
-            if (lower == "codex-windows-sandbox-service" || lower == "codex-windows-sandbox-setup") return false;
-
-            if (lower == "chatgpt" || lower.StartsWith("chatgpt-", StringComparison.Ordinal) || lower.StartsWith("chatgpt_", StringComparison.Ordinal))
-            {
-                return true;
-            }
-            return IsCodexProcessName(lower);
+            if (lower == "chatgpt-windows-sandbox-service" || lower == "chatgpt-windows-sandbox-setup") return false;
+            return lower == "chatgpt" ||
+                   lower.StartsWith("chatgpt-", StringComparison.Ordinal) ||
+                   lower.StartsWith("chatgpt_", StringComparison.Ordinal);
         }
 
         public static bool IsCodexProcessName(string name)
@@ -76,6 +100,32 @@ namespace ChatGptProxyTray
             return NormalizeName(name) == "codex-chrome-native-host";
         }
 
+        private static bool IsHelperProcessName(string name)
+        {
+            return HelperProcessNames.Contains(NormalizeName(name));
+        }
+
+        public static bool IsSkydiveProcessName(string name)
+        {
+            return NormalizeName(name) == "skydive";
+        }
+
+        private static ProcessKind? GetCandidateKind(string name)
+        {
+            string lower = NormalizeName(name);
+            if (lower.Length == 0) return null;
+            if (lower.StartsWith("chatgptproxytray", StringComparison.Ordinal)) return null;
+            if (lower == "codex-windows-sandbox-service" || lower == "codex-windows-sandbox-setup") return null;
+            if (IsChatGptProcessName(lower)) return ProcessKind.ChatGpt;
+            if (IsCodexProcessName(lower))
+            {
+                if (IsBrowserBridgeName(lower)) return ProcessKind.BrowserBridge;
+                return lower == "codex" ? ProcessKind.Codex : ProcessKind.Helper;
+            }
+            if (IsHelperProcessName(lower)) return ProcessKind.Helper;
+            return null;
+        }
+
         private static string NormalizeName(string name)
         {
             if (string.IsNullOrEmpty(name)) return "";
@@ -92,7 +142,10 @@ namespace ChatGptProxyTray
 
         public static List<ProcEntry> Query()
         {
-            Dictionary<int, string> live = new Dictionary<int, string>();
+            Dictionary<int, ProcEntry> snapshot;
+            TrySnapshotProcessTree(out snapshot);
+            Dictionary<int, LiveProcInfo> live = new Dictionary<int, LiveProcInfo>();
+            List<ProcEntry> allProcs = new List<ProcEntry>();
             Process[] all = null;
             try
             {
@@ -107,8 +160,23 @@ namespace ChatGptProxyTray
                         // 仅管理当前用户桌面会话中的进程，自动跳过 Session 0 系统服务和其他用户会话
                         if (process.SessionId != SelfSessionId) continue;
                         string procName = process.ProcessName;
-                        if (!IsTargetProcessName(procName)) continue;
-                        live[pid] = procName + ".exe";
+                        DateTime startTime = SafeGetStartTime(process);
+                        ProcEntry allEntry = new ProcEntry();
+                        allEntry.Pid = pid;
+                        allEntry.Name = procName + ".exe";
+                        allEntry.StartTime = startTime;
+                        ProcEntry snap;
+                        if (snapshot.TryGetValue(pid, out snap))
+                        {
+                            allEntry.ParentPid = snap.ParentPid;
+                            if (!string.IsNullOrEmpty(snap.Name)) allEntry.Name = snap.Name;
+                        }
+                        allProcs.Add(allEntry);
+                        if (!GetCandidateKind(allEntry.Name).HasValue) continue;
+                        LiveProcInfo info = new LiveProcInfo();
+                        info.Name = allEntry.Name;
+                        info.StartTime = startTime;
+                        live[pid] = info;
                     }
                     catch
                     {
@@ -141,16 +209,17 @@ namespace ChatGptProxyTray
                 List<int> stale = new List<int>();
                 foreach (KeyValuePair<int, ProcCacheItem> pair in ProcCache)
                 {
-                    string liveName;
-                    if (!live.TryGetValue(pair.Key, out liveName) ||
-                        !string.Equals(pair.Value.Name, liveName, StringComparison.OrdinalIgnoreCase))
+                    LiveProcInfo liveInfo;
+                    if (!live.TryGetValue(pair.Key, out liveInfo) ||
+                        !string.Equals(pair.Value.Name, liveInfo.Name, StringComparison.OrdinalIgnoreCase) ||
+                        !StartTimesCompatible(pair.Value.StartTime, liveInfo.StartTime))
                     {
                         stale.Add(pair.Key);
                     }
                 }
                 for (int i = 0; i < stale.Count; i++) ProcCache.Remove(stale[i]);
 
-                foreach (KeyValuePair<int, string> pair in live)
+                foreach (KeyValuePair<int, LiveProcInfo> pair in live)
                 {
                     if (!ProcCache.ContainsKey(pair.Key)) missingPids.Add(pair.Key);
                 }
@@ -159,12 +228,32 @@ namespace ChatGptProxyTray
             if (missingPids.Count > 0)
             {
                 FetchMissingFromWmi(missingPids);
+                lock (CacheSync)
+                {
+                    for (int i = 0; i < missingPids.Count; i++)
+                    {
+                        ProcCacheItem cached;
+                        LiveProcInfo info;
+                        if (ProcCache.TryGetValue(missingPids[i], out cached) &&
+                            cached.StartTime == DateTime.MinValue &&
+                            live.TryGetValue(missingPids[i], out info))
+                        {
+                            cached.StartTime = info.StartTime;
+                        }
+                    }
+                }
             }
 
             List<ProcEntry> result = new List<ProcEntry>(live.Count);
+            List<ProcEntry> candidates = new List<ProcEntry>(live.Count);
+            Dictionary<int, ProcEntry> allByPid = new Dictionary<int, ProcEntry>();
+            for (int i = 0; i < allProcs.Count; i++)
+            {
+                if (!allByPid.ContainsKey(allProcs[i].Pid)) allByPid.Add(allProcs[i].Pid, allProcs[i]);
+            }
             lock (CacheSync)
             {
-                foreach (KeyValuePair<int, string> pair in live)
+                foreach (KeyValuePair<int, LiveProcInfo> pair in live)
                 {
                     ProcEntry entry = new ProcEntry();
                     entry.Pid = pair.Key;
@@ -172,18 +261,214 @@ namespace ChatGptProxyTray
                     if (ProcCache.TryGetValue(pair.Key, out cached))
                     {
                         entry.ParentPid = cached.ParentPid;
-                        entry.Name = string.IsNullOrEmpty(cached.Name) ? pair.Value : cached.Name;
+                        entry.Name = string.IsNullOrEmpty(cached.Name) ? pair.Value.Name : cached.Name;
                         entry.CommandLine = cached.CommandLine;
+                        entry.StartTime = cached.StartTime != DateTime.MinValue ? cached.StartTime : pair.Value.StartTime;
+                        entry.Kind = cached.Kind;
                     }
                     else
                     {
-                        entry.Name = pair.Value;
+                        entry.Name = pair.Value.Name;
                         entry.CommandLine = "";
+                        entry.StartTime = pair.Value.StartTime;
                     }
-                    result.Add(entry);
+                    ProcEntry liveEntry;
+                    if (allByPid.TryGetValue(pair.Key, out liveEntry) && liveEntry.ParentPid > 0)
+                    {
+                        entry.ParentPid = liveEntry.ParentPid;
+                    }
+                    candidates.Add(entry);
+                }
+            }
+
+            result = SelectOwnedProcesses(candidates, allProcs);
+            lock (CacheSync)
+            {
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    ProcCacheItem cached;
+                    if (ProcCache.TryGetValue(candidates[i].Pid, out cached)) cached.Kind = candidates[i].Kind;
                 }
             }
             return result;
+        }
+
+        private static bool TrySnapshotProcessTree(out Dictionary<int, ProcEntry> entries)
+        {
+            entries = new Dictionary<int, ProcEntry>();
+            IntPtr snapshot = NativeMethods.CreateToolhelp32Snapshot(0x00000002, 0);
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return false;
+            try
+            {
+                PROCESSENTRY32W native = new PROCESSENTRY32W();
+                native.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                bool ok = NativeMethods.Process32FirstW(snapshot, ref native);
+                while (ok)
+                {
+                    ProcEntry entry = new ProcEntry();
+                    entry.Pid = (int)native.th32ProcessID;
+                    entry.ParentPid = (int)native.th32ParentProcessID;
+                    entry.Name = native.szExeFile ?? "";
+                    if (!entries.ContainsKey(entry.Pid)) entries.Add(entry.Pid, entry);
+                    native.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                    ok = NativeMethods.Process32NextW(snapshot, ref native);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("枚举进程树失败: " + ex.Message);
+            }
+            finally
+            {
+                try { NativeMethods.CloseHandle(snapshot); } catch { }
+            }
+            return entries.Count > 0;
+        }
+
+        // 判断进程是否位于某个 ChatGPT* 进程的子树中。父 PID 可能被复用，
+        // 因此沿父链向上时必须校验父进程的启动时间不晚于子进程。
+        public static bool HasChatGptAncestor(ProcEntry entry, List<ProcEntry> allProcesses)
+        {
+            if (entry == null || allProcesses == null || entry.ParentPid <= 0) return false;
+            Dictionary<int, ProcEntry> byPid = new Dictionary<int, ProcEntry>();
+            for (int i = 0; i < allProcesses.Count; i++)
+            {
+                if (!byPid.ContainsKey(allProcesses[i].Pid)) byPid.Add(allProcesses[i].Pid, allProcesses[i]);
+            }
+            HashSet<int> visited = new HashSet<int>();
+            int currentPid = entry.ParentPid;
+            ProcEntry child = entry;
+            for (int depth = 0; depth < 64; depth++)
+            {
+                if (currentPid <= 0 || currentPid == entry.Pid || !visited.Add(currentPid)) return false;
+                ProcEntry parent;
+                if (!byPid.TryGetValue(currentPid, out parent)) return false;
+                if (parent.StartTime != DateTime.MinValue &&
+                    child.StartTime != DateTime.MinValue &&
+                    parent.StartTime > child.StartTime.AddSeconds(2))
+                {
+                    return false;
+                }
+                if (IsChatGptProcessName(parent.Name)) return true;
+                child = parent;
+                currentPid = parent.ParentPid;
+            }
+            return false;
+        }
+
+        // 从候选进程中筛出归属于 ChatGPT 的进程：
+        // ChatGPT* 本身直接纳入；codex 与辅助进程必须位于 ChatGPT 进程树中。
+        // 已缓存的 Codex/Helper 在父进程先退出时继续保留，避免主进程退出瞬间漏掉孤儿。
+        public static List<ProcEntry> SelectOwnedProcesses(List<ProcEntry> candidates, List<ProcEntry> allProcesses)
+        {
+            List<ProcEntry> owned = new List<ProcEntry>();
+            if (candidates == null) return owned;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ProcEntry entry = candidates[i];
+                if (entry == null) continue;
+                ProcessKind? baseKind = GetCandidateKind(entry.Name);
+                if (!baseKind.HasValue) continue;
+                ProcessKind kind = baseKind.Value;
+                if (kind == ProcessKind.ChatGpt)
+                {
+                    entry.Kind = kind;
+                    owned.Add(entry);
+                    continue;
+                }
+                if (kind == ProcessKind.BrowserBridge)
+                {
+                    entry.Kind = ProcessKind.Unknown;
+                    continue;
+                }
+                if (HasChatGptAncestor(entry, allProcesses))
+                {
+                    entry.Kind = kind;
+                    owned.Add(entry);
+                    continue;
+                }
+                if ((kind == ProcessKind.Codex && entry.Kind == ProcessKind.Codex) ||
+                    (kind == ProcessKind.Helper && entry.Kind == ProcessKind.Helper))
+                {
+                    // 运行时归属已经确认过，保留缓存归属。
+                    owned.Add(entry);
+                    continue;
+                }
+                entry.Kind = ProcessKind.Unknown;
+            }
+            return owned;
+        }
+
+        public static List<ProcEntry> QuerySkydive()
+        {
+            List<ProcEntry> list = new List<ProcEntry>();
+            Process[] all = null;
+            try
+            {
+                all = Process.GetProcesses();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    Process process = all[i];
+                    try
+                    {
+                        int pid = process.Id;
+                        if (pid == SelfPid) continue;
+                        if (process.SessionId != SelfSessionId) continue;
+                        if (!IsSkydiveProcessName(process.ProcessName)) continue;
+                        ProcEntry entry = new ProcEntry();
+                        entry.Pid = pid;
+                        entry.Name = process.ProcessName + ".exe";
+                        entry.StartTime = SafeGetStartTime(process);
+                        entry.Kind = ProcessKind.Skydive;
+                        list.Add(entry);
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        try { process.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("枚举 Skydive 进程失败: " + ex.Message);
+            }
+            return list;
+        }
+
+        private static DateTime SafeGetStartTime(Process process)
+        {
+            try
+            {
+                return process.StartTime;
+            }
+            catch
+            {
+                return DateTime.MinValue;
+            }
+        }
+
+        private static DateTime SafeGetStartTime(int pid)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById(pid))
+                {
+                    return SafeGetStartTime(process);
+                }
+            }
+            catch
+            {
+                return DateTime.MinValue;
+            }
+        }
+
+        private static bool StartTimesCompatible(DateTime cached, DateTime live)
+        {
+            if (cached == DateTime.MinValue || live == DateTime.MinValue) return true;
+            return Math.Abs((cached - live).TotalSeconds) <= 2;
         }
 
         private static void FetchMissingFromWmi(List<int> pids)
@@ -233,12 +518,12 @@ namespace ChatGptProxyTray
 
         private static List<ProcEntry> QueryWmiFallback()
         {
-            List<ProcEntry> list = new List<ProcEntry>();
+            List<ProcEntry> candidates = new List<ProcEntry>();
+            List<ProcEntry> allProcs = new List<ProcEntry>();
             try
             {
                 const string queryText =
-                    "SELECT ProcessId, ParentProcessId, SessionId, Name, CommandLine FROM Win32_Process " +
-                    "WHERE Name LIKE 'ChatGPT%' OR Name LIKE 'codex%'";
+                    "SELECT ProcessId, ParentProcessId, SessionId, Name, CommandLine FROM Win32_Process";
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(queryText))
                 {
                     using (ManagementObjectCollection results = searcher.Get())
@@ -251,24 +536,45 @@ namespace ChatGptProxyTray
                                 object sessionObj = item["SessionId"];
                                 int sessionId = sessionObj == null ? -1 : Convert.ToInt32(sessionObj, CultureInfo.InvariantCulture);
                                 string name = Convert.ToString(item["Name"]) ?? "";
-                                if (pid == SelfPid || sessionId != SelfSessionId || !IsTargetProcessName(name)) continue;
+                                if (pid == SelfPid || sessionId != SelfSessionId || string.IsNullOrEmpty(name)) continue;
                                 ProcEntry entry = new ProcEntry();
                                 entry.Pid = pid;
                                 object parent = item["ParentProcessId"];
                                 entry.ParentPid = parent == null ? 0 : Convert.ToInt32(parent, CultureInfo.InvariantCulture);
                                 entry.Name = name;
                                 entry.CommandLine = Convert.ToString(item["CommandLine"]) ?? "";
-                                list.Add(entry);
+                                ProcessKind? kind = GetCandidateKind(name);
+                                if (!kind.HasValue) entry.StartTime = DateTime.MinValue;
+                                else entry.StartTime = SafeGetStartTime(pid);
+                                allProcs.Add(entry);
+                                if (kind.HasValue) candidates.Add(entry);
                             }
                         }
                     }
                 }
+                List<ProcEntry> owned = SelectOwnedProcesses(candidates, allProcs);
+                lock (CacheSync)
+                {
+                    ProcCache.Clear();
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        ProcEntry entry = candidates[i];
+                        ProcCacheItem cached = new ProcCacheItem();
+                        cached.ParentPid = entry.ParentPid;
+                        cached.Name = entry.Name;
+                        cached.CommandLine = entry.CommandLine;
+                        cached.StartTime = entry.StartTime;
+                        cached.Kind = entry.Kind;
+                        ProcCache[entry.Pid] = cached;
+                    }
+                }
+                return owned;
             }
             catch (Exception ex)
             {
                 Log.Warn("WMI 进程查询失败: " + ex.Message);
             }
-            return list;
+            return new List<ProcEntry>();
         }
 
         public static ProcEntry FindMain(List<ProcEntry> processes)
@@ -295,22 +601,72 @@ namespace ChatGptProxyTray
 
         private static ProcEntry FindRootByName(List<ProcEntry> processes, string targetName)
         {
+            List<ProcEntry> candidates = new List<ProcEntry>();
             for (int i = 0; i < processes.Count; i++)
             {
                 ProcEntry entry = processes[i];
                 if (!string.Equals(entry.Name, targetName, StringComparison.OrdinalIgnoreCase)) continue;
-                bool parentInSet = false;
-                for (int j = 0; j < processes.Count; j++)
-                {
-                    if (processes[j].Pid == entry.ParentPid)
-                    {
-                        parentInSet = true;
-                        break;
-                    }
-                }
-                if (!parentInSet) return entry;
+                candidates.Add(entry);
+            }
+            if (candidates.Count == 0) return null;
+
+            // Chromium 的主进程没有 --type=，renderer/utility/gpu/crashpad 等子进程都带 --type=。
+            // 仅凭“父 PID 不在目标进程集合里”判断根进程并不可靠：启动器退出后，
+            // 它的 PID 可能在 ChatGPT 运行期间被自己的子进程复用，于是主进程的 ParentPid
+            // 恰好指向集合内的子进程，真正的根反而被排除，工具会误把 utility 子进程当成主进程。
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ProcEntry entry = candidates[i];
+                if (HasChromiumTypeSwitch(entry.CommandLine)) continue;
+                if (!HasLiveParent(entry, processes)) return entry;
+            }
+
+            // WMI 命令行暂时缺失或父 PID 无法判定时，优先选择带代理参数且不是 Chromium 子进程的实例。
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ProcEntry entry = candidates[i];
+                if (HasChromiumTypeSwitch(entry.CommandLine)) continue;
+                if (!string.IsNullOrEmpty(ProxyProfile.ExtractProxyServer(entry.CommandLine))) return entry;
+            }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ProcEntry entry = candidates[i];
+                if (!HasChromiumTypeSwitch(entry.CommandLine)) return entry;
+            }
+
+            // 兼容旧逻辑：找不到无 --type= 的实例时，退回“父 PID 不在集合内”的判断。
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ProcEntry entry = candidates[i];
+                if (!HasLiveParent(entry, processes)) return entry;
             }
             return null;
+        }
+
+        private static bool HasChromiumTypeSwitch(string commandLine)
+        {
+            if (string.IsNullOrEmpty(commandLine)) return false;
+            return (" " + commandLine).IndexOf(" --type=", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool HasLiveParent(ProcEntry entry, List<ProcEntry> processes)
+        {
+            if (entry == null || processes == null) return false;
+            for (int i = 0; i < processes.Count; i++)
+            {
+                ProcEntry candidateParent = processes[i];
+                if (candidateParent.Pid != entry.ParentPid || candidateParent.Pid == entry.Pid) continue;
+                if (entry.StartTime != DateTime.MinValue &&
+                    candidateParent.StartTime != DateTime.MinValue &&
+                    candidateParent.StartTime > entry.StartTime.AddSeconds(2))
+                {
+                    // 父进程不可能晚于子进程创建；说明该 ParentPid 已被更年轻的目标进程复用。
+                    return false;
+                }
+                return true;
+            }
+            return false;
         }
 
         public static AppState Evaluate(List<ProcEntry> processes, string expectedProxyUrl, out string detectedProxyUrl, out ProcEntry main)
